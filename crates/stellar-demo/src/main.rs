@@ -10,11 +10,24 @@
 //! - Shift: torch boost (4x thrust). 1-4: time warp 1x / 10x / 100x / 1000x
 //! - P: pause. H: toggle HUD. Esc: release / capture mouse.
 //! - F5: quicksave. F9: quickload (saves/quicksave.json).
+//! - Shift+1..9: save manual slot 1..9 (saves/manual-01.json .. manual-09.json).
+//!   Alt+1..9: load manual slot 1..9. (Shift+1..4 also set warp 1..4x,
+//!   as 1-4 are warp keys; the save still happens.)
+//! - Docking: fly within a station dock port's capture gates (distance,
+//!   relative speed, approach angle) and hold for its dwell time; the
+//!   ship docks and an autosave is written. Backspace undocks.
+//! - Gamepad (Xbox layout, first connected pad): left stick strafe / up,
+//!   triggers forward / reverse, right stick look, DPad warp, Start pause.
 //! - O: toggle predicted orbit lines (on by default): the ship's
 //!   two-body orbit about its nearest massive body, drawn as markers.
 //! - --screenshot PATH: capture one frame after ~3 s and exit.
 
+mod audio;
+mod bindings_input;
+mod biomes;
+mod formations;
 mod guidance;
+mod hud_nav;
 mod intent;
 mod intent_gamepad;
 mod perf_harness;
@@ -23,13 +36,18 @@ mod star_profiles;
 mod station;
 mod station_visual;
 mod system;
+mod terrain;
+mod textures;
 
 use intent::{
     ShipIntent, apply_intent, apply_thrust, keyboard_intent, mouse_capture, mouse_intent,
     reset_intent,
 };
+use intent_gamepad::{ActiveGamepad, GamepadIntentConfig, gamepad_intent, track_active_gamepad};
 use perf_harness::{BenchConfig, PerfStats};
-use save::handle_quicksave;
+use save::{SaveManager, handle_quicksave};
+use station::{StationSpec, build_station_orbit};
+use station_visual::build_station_mesh;
 
 #[cfg(test)]
 #[path = "asset_tests.rs"]
@@ -43,6 +61,7 @@ use bevy::prelude::*;
 use bevy::render::view::Msaa;
 use bevy::render::view::screenshot::{Capturing, Screenshot, save_to_disk};
 use bevy::window::WindowResolution;
+use stellar_engine::dock::{DockPlugin, DockPortDefinition, DockPorts, DockState, relative_nav};
 use stellar_engine::physics::{
     BodyId, CollisionFilter, ContactConfig, G, Kind, StepConfig, Vec3d, advance_with_contacts,
 };
@@ -116,6 +135,26 @@ const SHIP_MODEL_CHILD_SCALE: f32 = 0.0245;
 /// ~10 s at 60 fps. The load is expected to be far faster; this only
 /// surfaces a stuck load instead of leaving it silent.
 const SHIP_MODEL_WARN_AFTER_FRAMES: u32 = 600;
+
+/// Demo-side docking state for the single station spawned at startup.
+///
+/// Holds the station's [`BodyId`] and the [`StationSpec`] it was built
+/// from (ports, capture gates) plus the capture state machine's dwell
+/// accumulation and the currently docked port (if any). Kept separate
+/// from `ShipControl` so `save.rs`'s snapshot section is untouched.
+#[derive(Resource)]
+struct StationRuntime {
+    station_id: BodyId,
+    spec: StationSpec,
+    /// Port whose instantaneous capture gates are currently satisfied.
+    dwell_port: Option<usize>,
+    /// Continuous seconds the gates have held for `dwell_port`.
+    dwell_s: f64,
+    /// Port the ship is docked at, if `DockState` holds the ship.
+    docked_port: Option<usize>,
+    /// Whether the procedural station visual has been attached.
+    visual_attached: bool,
+}
 
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Default)]
 enum ShipModelState {
@@ -265,6 +304,39 @@ fn main() {
         );
     }
 
+    // Station: one procedural station in low orbit about the innermost
+    // planet (smallest barycentric distance, as for the spawn aim).
+    // Added to the world before `PhysicsState` so `reconcile_body_visuals`
+    // spawns its `BodyVisual` like any other body; `DockPorts` and the
+    // procedural visual are wired in Startup / Update below. The ship
+    // borrow above is dead by here, so `world` can become mutable.
+    let mut world = world;
+    let station_spec = StationSpec {
+        // The contact solver parks the ship at station.radius +
+        // ship.radius (140 m) from the centre; the default port sits
+        // at 150 m, so the PLAN example 0.5 m distance gate is
+        // unreachable in play. 15 m covers contact parking; the
+        // speed/angle gates and dwell stay at the PLAN defaults.
+        ports: vec![station::DockPort {
+            max_distance: 15.0,
+            ..Default::default()
+        }],
+        ..StationSpec::default()
+    };
+    let innermost_planet = world
+        .bodies
+        .iter()
+        .filter(|b| b.kind == Kind::Planet)
+        .min_by(|a, b| {
+            a.position
+                .length_squared()
+                .partial_cmp(&b.position.length_squared())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .expect("system defines planets")
+        .clone();
+    let station_id = world.add(build_station_orbit(&innermost_planet, &station_spec));
+
     App::new()
         .add_plugins(
             DefaultPlugins
@@ -318,6 +390,16 @@ fn main() {
             taken: false,
             delay_s: 3.0,
         })
+        .insert_resource(StationRuntime {
+            station_id,
+            spec: station_spec,
+            dwell_port: None,
+            dwell_s: 0.0,
+            docked_port: None,
+            visual_attached: false,
+        })
+        .insert_resource(GamepadIntentConfig::default())
+        .insert_resource(ActiveGamepad::default())
         .insert_resource(ShipIntent::default())
         .insert_resource(PerfStats::default())
         .insert_resource(BenchConfig::new(bench_active, bench_duration_secs))
@@ -334,9 +416,10 @@ fn main() {
             BodyRenderPlugin,
             StarfieldPlugin,
             LightingPlugin,
+            DockPlugin,
             ScriptingPlugin,
         ))
-        .add_systems(Startup, (setup, load_ship_model))
+        .add_systems(Startup, (setup, load_ship_model, populate_dock_ports))
         .add_systems(
             Update,
             (
@@ -351,14 +434,18 @@ fn main() {
                 // state, then step_physics steps with the frozen intent.
                 (
                     reset_intent,
-                    (mouse_capture, keyboard_intent, mouse_intent),
+                    (mouse_capture, keyboard_intent, mouse_intent, gamepad_intent),
                     apply_intent,
                     handle_quicksave,
+                    handle_manual_slots,
                     step_physics,
+                    update_docking,
                 )
                     .chain(),
+                track_active_gamepad,
                 recenter_on_ship,
                 attach_ship_model,
+                attach_station_visual,
                 hide_ship_helper_nodes,
                 update_camera.after(sync_body_transforms),
                 sync_ship_orientation.after(sync_body_transforms),
@@ -432,6 +519,235 @@ fn load_ship_model(mut commands: Commands, asset_server: Res<AssetServer>) {
         wait_frames: 0,
         warned_slow: false,
     });
+}
+
+/// Authors the station's dock ports into the engine [`DockPorts`]
+/// registry (Startup, after `DockPlugin` initialised it empty).
+/// Port ids are 1-based in spec order; offsets are the spec's
+/// carrier-local `local_offset`s, so `reconcile_dock_port_markers`
+/// places a marker at each port every frame.
+fn populate_dock_ports(station: Res<StationRuntime>, mut registry: ResMut<DockPorts>) {
+    for (index, port) in station.spec.ports.iter().enumerate() {
+        registry.add_port(
+            station.station_id,
+            DockPortDefinition::new(index as u64 + 1, port.local_offset),
+        );
+    }
+    info!(
+        "authored {} dock port(s) for station BodyId({})",
+        station.spec.ports.len(),
+        station.station_id.0
+    );
+}
+
+/// Spawns the station's procedural visual (ring/hub/spokes/panels/
+/// port markers, via `station_visual::build_station_mesh`) as children
+/// of the station's `BodyVisual`, once that visual exists.
+///
+/// The meshes are unit-space (1.0 = spec radius) and the parent
+/// visual is scaled by `visual_scale` = the station radius, so the
+/// children take identity scale and inherit the radius — applying
+/// `station_visual_scale` on top would double-scale. The parent's
+/// procedural sphere material is removed (its `Mesh3d` is kept, as
+/// `sync_body_transforms` requires it) so the sphere does not hide
+/// the station inside it.
+fn attach_station_visual(
+    mut commands: Commands,
+    mut station: ResMut<StationRuntime>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    visuals: Query<(Entity, &BodyVisual)>,
+) {
+    if station.visual_attached {
+        return;
+    }
+    let Some((entity, _)) = visuals.iter().find(|(_, v)| v.id == station.station_id) else {
+        return; // reconcile_body_visuals has not spawned it yet
+    };
+    let parts = build_station_mesh(&station.spec);
+    let part_count = parts.len();
+    station.visual_attached = true;
+    commands.entity(entity).with_children(|parent| {
+        for (mesh, material) in parts {
+            parent.spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(materials.add(material)),
+                Transform::from_scale(Vec3::splat(1.0)),
+            ));
+        }
+    });
+    commands
+        .entity(entity)
+        .remove::<MeshMaterial3d<StandardMaterial>>();
+    info!(
+        "attached procedural station visual ({} parts) to BodyId({})",
+        part_count, station.station_id.0
+    );
+}
+
+/// Manual save slots: Shift+Digit1..9 saves, Alt+Digit1..9 loads
+/// `SaveManager` manual slots 1..9 (`saves/manual-0N.json`). Runs at
+/// the pre-step boundary like `handle_quicksave`, so captures see
+/// zero unconsumed thrust. `--bench` owns state and skips both.
+fn handle_manual_slots(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut state: ResMut<PhysicsState>,
+    mut config: ResMut<SimConfig>,
+    mut control: ResMut<ShipControl>,
+    bench: Res<BenchConfig>,
+) {
+    if bench.active {
+        return;
+    }
+    let digit = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ]
+    .iter()
+    .position(|key| keys.just_pressed(*key))
+    .map(|index| index + 1);
+    let Some(slot) = digit else { return };
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let manager = SaveManager::new(std::path::Path::new("saves"));
+    if shift {
+        match manager.save_slot(slot, &state, &config, &control) {
+            Ok(_) => {
+                control.message = format!("Saved to slot {slot}");
+                control.message_time = 3.0;
+            }
+            Err(err) => {
+                control.message = format!("Save slot {slot} failed: {err}");
+                control.message_time = 5.0;
+            }
+        }
+    } else if alt {
+        match manager.load_slot(slot, &mut state, &mut config, &mut control) {
+            Ok(_) => {
+                control.message = format!("Loaded slot {slot}");
+                control.message_time = 3.0;
+            }
+            Err(err) => {
+                control.message = format!("Load slot {slot} failed: {err}");
+                control.message_time = 5.0;
+            }
+        }
+    }
+}
+
+/// Docking state machine, run after `step_physics` each frame.
+///
+/// Not docked: evaluate every port's instantaneous capture gates
+/// (`DockPort::evaluate_capture`) for the ship; while the same port
+/// stays ready, accumulate dwell. At the port's `dwell_time_s`, call
+/// `DockState::dock_at` (presentation) and pin the ship's physics
+/// state to the port (position/velocity matched to the station,
+/// thrust zeroed), then autosave. Docked: keep the ship pinned each
+/// frame; Backspace undocks (`DockState::undock`) and separates the
+/// ship along the port's forward at 5 m/s relative to the station.
+fn update_docking(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut state: ResMut<PhysicsState>,
+    mut config: ResMut<SimConfig>,
+    mut control: ResMut<ShipControl>,
+    mut dock_state: ResMut<DockState>,
+    mut station: ResMut<StationRuntime>,
+    bench: Res<BenchConfig>,
+) {
+    if bench.active {
+        return;
+    }
+    let Some(ship_id) = state
+        .world
+        .bodies
+        .iter()
+        .find(|b| b.kind == Kind::Ship)
+        .map(|b| b.id)
+    else {
+        return;
+    };
+    let Some(station_body) = state.body(station.station_id).cloned() else {
+        return;
+    };
+    if let Some(port_index) = station.docked_port {
+        let Some(port) = station.spec.ports.get(port_index).cloned() else {
+            station.docked_port = None;
+            return;
+        };
+        if keys.just_pressed(KeyCode::Backspace) {
+            dock_state.undock(ship_id);
+            station.docked_port = None;
+            if let Some(ship) = state.world.get_mut(ship_id) {
+                ship.velocity = station_body.velocity + port.forward * 5.0;
+                ship.external_accel = Vec3d::ZERO;
+            }
+            control.message = format!("Undocked from {}", port.name);
+            control.message_time = 5.0;
+            return;
+        }
+        // Pinned: ride the station until undock. Zeroing
+        // `external_accel` keeps the state at a step boundary.
+        if let Some(ship) = state.world.get_mut(ship_id) {
+            ship.position = station_body.position + port.local_offset;
+            ship.velocity = station_body.velocity;
+            ship.external_accel = Vec3d::ZERO;
+        }
+        return;
+    }
+    let Some(ship) = state.world.get(ship_id).cloned() else {
+        return;
+    };
+    let ready = station
+        .spec
+        .ports
+        .iter()
+        .position(|port| port.capture_ready(&station_body, ship.position, ship.velocity));
+    let Some(port_index) = ready else {
+        station.dwell_port = None;
+        station.dwell_s = 0.0;
+        return;
+    };
+    if station.dwell_port == Some(port_index) {
+        station.dwell_s += time.delta_secs() as f64;
+    } else {
+        station.dwell_port = Some(port_index);
+        station.dwell_s = time.delta_secs() as f64;
+    }
+    let port = station.spec.ports[port_index].clone();
+    if station.dwell_s < port.dwell_time_s {
+        return;
+    }
+    dock_state.dock_at(ship_id, station.station_id, port.local_offset);
+    station.docked_port = Some(port_index);
+    station.dwell_port = None;
+    station.dwell_s = 0.0;
+    if let Some(ship) = state.world.get_mut(ship_id) {
+        ship.position = station_body.position + port.local_offset;
+        ship.velocity = station_body.velocity;
+        ship.external_accel = Vec3d::ZERO;
+    }
+    control.message = format!("Docked at {} {}", station_body.name, port.name);
+    control.message_time = 5.0;
+    info!(
+        "docked ship BodyId({}) at {} {} (BodyId({}))",
+        ship_id.0, station_body.name, port.name, station.station_id.0
+    );
+    match SaveManager::new(std::path::Path::new("saves")).autosave(&state, &config, &control) {
+        Ok(info) => info!(
+            "autosaved on dock to {} (sim t {:.0} s)",
+            info.file,
+            info.sim_time_s.unwrap_or(0.0)
+        ),
+        Err(err) => warn!("autosave on dock failed: {err}"),
+    }
 }
 
 /// Attaches the loaded ship scene as a child of the ship's `BodyVisual`
@@ -1245,6 +1561,8 @@ fn update_hud(
     mut control: ResMut<ShipControl>,
     mut text: Single<&mut Text>,
     perf: Res<PerfStats>,
+    dock_state: Res<DockState>,
+    station: Res<StationRuntime>,
 ) {
     // Transient messages (e.g. impact respawns) expire on real time,
     // even while the HUD itself is hidden.
@@ -1285,7 +1603,7 @@ fn update_hud(
         "Stellar pocket system - bodies: {}  warp: {}x  {}\n\
          speed rel. to {}: {:.0} m/s (barycentric {:.0} m/s, {:.4} c)  sim t: {:.0} s\n\
          FPS: {:.1} (rolling 60)  frame: {:.2} ms (p95 {:.2})  physics: {:.2} ms (p95 {:.2})\n\
-         Click: capture mouse   W/S/A/D/R/F: thrust   Shift: boost   1-4: warp   P: pause   O: orbit lines on/off   F5: quicksave   F9: quickload",
+         Click: capture mouse   W/S/A/D/R/F: thrust   Shift: boost   1-4: warp   P: pause   O: orbit lines on/off   F5: quicksave   F9: quickload   Shift+1-9: save slot   Alt+1-9: load slot   Backspace: undock",
         state.world.bodies.len(),
         config.warp,
         if config.paused { "PAUSED" } else { "" },
@@ -1300,6 +1618,44 @@ fn update_hud(
         perf.mean_physics_ms(),
         perf.p95_physics_ms(),
     );
+    // Relative-nav to the station when near it (or docked): range,
+    // closure (+ = closing), lateral speed, and the closest port's
+    // capture gates (distance / relative speed / approach angle).
+    if let Some(station_body) = state.body(station.station_id) {
+        let nav = relative_nav(ship, station_body);
+        if nav.range < 10_000.0 || dock_state.is_docked(ship.id) {
+            let closest = station
+                .spec
+                .ports
+                .iter()
+                .map(|port| {
+                    (
+                        port,
+                        port.evaluate_capture(station_body, ship.position, ship.velocity),
+                    )
+                })
+                .min_by(|a, b| {
+                    a.1.distance
+                        .partial_cmp(&b.1.distance)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            match closest {
+                Some((port, eval)) => text.0.push_str(&format!(
+                    "\n{}: range {:.0} m  closure {:+.1} m/s  lateral {:.1} m/s  | {}: dist {:.1} m (<= {:.1})  rel {:.1} m/s (<= {:.1})  angle {:.1} deg (<= {:.1})  dwell {:.1}/{:.1} s{}",
+                    station_body.name, nav.range, nav.closure, nav.lateral,
+                    port.name, eval.distance, port.max_distance,
+                    eval.relative_speed, port.max_relative_speed,
+                    eval.approach_angle_deg, port.max_approach_angle_deg,
+                    station.dwell_s, port.dwell_time_s,
+                    if dock_state.is_docked(ship.id) { "  DOCKED" } else { "" },
+                )),
+                None => text.0.push_str(&format!(
+                    "\n{}: range {:.0} m  closure {:+.1} m/s  lateral {:.1} m/s",
+                    station_body.name, nav.range, nav.closure, nav.lateral
+                )),
+            }
+        }
+    }
     if control.message_time > 0.0 {
         text.0.push_str(&format!("\n{}", control.message));
     }

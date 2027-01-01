@@ -42,7 +42,6 @@
 //! asked for. A partial-arc ring would need a custom mesh for no
 //! benefit at this fidelity.
 
-use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
 
 use crate::station::{DockPort, StationSpec};
@@ -336,7 +335,7 @@ mod tests {
 
     fn position_values(mesh: &Mesh) -> Vec<[f32; 3]> {
         match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
-            Some(VertexAttributeValues::Float32x3(values)) => values.clone(),
+            Some(bevy::mesh::VertexAttributeValues::Float32x3(values)) => values.clone(),
             other => panic!("expected Float32x3 POSITION, got {other:?}"),
         }
     }

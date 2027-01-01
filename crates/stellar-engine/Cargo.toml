@@ -1,0 +1,23 @@
+[package]
+name = "stellar-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Game-agnostic engine for realistic space sims: high-precision n-body gravity, swept collision, 6-DoF Newtonian flight, high-fidelity lighting (Bevy 0.20)."
+
+[lib]
+name = "stellar_engine"
+path = "src/lib.rs"
+
+[dependencies]
+# The physics kernel (stellar_engine::physics) is deliberately Bevy-free so it
+# can be unit-tested, benchmarked, and later ported to GPU/WASM without Bevy.
+# Bevy is used only in the rendering / input / app-integration layer.
+bevy.workspace = true
+glam.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Tests for the physics kernel must not require a GPU or a window.

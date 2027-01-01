@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/stellar-engine", "crates/stellar-demo"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = [
+    "3d", "ui", "default_font", "png", "keyboard", "mouse", "x11", "wayland",
+    "webgl2",
+] }
+glam = { version = "0.34", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# Build discipline (see PLAN.md § Ground rules):
+# - debug = 1 (line tables only) + incremental off: ~2-3x smaller artifacts,
+#   matters on this 99%-full home partition.
+# - sccache is the global rustc-wrapper (see ~/.cargo/config.toml); do not
+#   override it here.
+# - Release: thin LTO, opt 3. Split debug info not available on this host.
+[profile.dev]
+opt-level = 1
+debug = 1
+incremental = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

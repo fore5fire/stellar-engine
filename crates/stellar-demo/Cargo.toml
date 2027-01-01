@@ -1,0 +1,22 @@
+[package]
+name = "stellar-demo"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pocket solar system demo for the Stellar engine: flyable binary-star system, n-body physics, high-fidelity lighting."
+
+[[bin]]
+name = "stellar-demo"
+path = "src/main.rs"
+
+[dependencies]
+bevy.workspace = true
+stellar-engine = { path = "../stellar-engine" }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[profile.dev.package.bevy]
+# Bevy itself does not need debug info for our iteration loop.
+debug = false

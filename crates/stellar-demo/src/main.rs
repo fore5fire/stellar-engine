@@ -9,6 +9,8 @@
 //! - W / S: thrust forward / reverse, A / D: strafe, R / F: vertical
 //! - Shift: torch boost (4x thrust). 1-4: time warp 1x / 10x / 100x / 1000x
 //! - P: pause. H: toggle HUD. Esc: release / capture mouse.
+//! - O: toggle predicted orbit lines (on by default): the ship's
+//!   two-body orbit about its nearest massive body, drawn as markers.
 //! - --screenshot PATH: capture one frame after ~3 s and exit.
 
 mod system;
@@ -18,13 +20,16 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Capturing, Screenshot, save_to_disk};
 use bevy::window::{CursorGrabMode, CursorOptions, WindowResolution};
 use stellar_engine::physics::collision::earliest_impact;
-use stellar_engine::physics::{BodyId, Kind, StepConfig, Vec3d};
+use stellar_engine::physics::{BodyId, G, Kind, StepConfig, Vec3d};
 use stellar_engine::render::{
-    BodyRenderPlugin, FrameOrigin, LightingPlugin, PhysicsState, StarfieldPlugin,
+    BodyRenderPlugin, BodyVisual, FrameOrigin, LightingPlugin, PhysicsState, StarfieldPlugin,
     body_render::sync_body_transforms,
     lighting::{StarLightProfile, StarLightProfiles},
 };
-use system::{build_pocket_system, recommended_softening};
+use system::{MIN_GRAVITATING_MASS, build_pocket_system, recommended_softening};
+
+/// Number of marker points sampled along the predicted orbit.
+const ORBIT_POINT_COUNT: usize = 64;
 
 /// Torch-drive acceleration, m/s^2. Chosen so a ~5e8 m crossing takes
 /// ~10 minutes at full thrust (see docs/demo-system.md). This is a demo
@@ -59,6 +64,8 @@ struct ShipControl {
     /// Seconds of real time remaining before `message` stops displaying.
     /// Decremented by `update_hud`.
     message_time: f32,
+    /// Whether the predicted-orbit markers are drawn (O key; default on).
+    show_orbit: bool,
 }
 
 #[derive(Resource, Default)]
@@ -161,6 +168,7 @@ fn main() {
             show_hud: true,
             message: String::new(),
             message_time: 0.0,
+            show_orbit: true,
         })
         .insert_resource(ScreenshotRequest {
             path: screenshot_path,
@@ -176,6 +184,10 @@ fn main() {
                 step_physics,
                 recenter_on_ship,
                 update_camera.after(sync_body_transforms),
+                sync_ship_orientation.after(sync_body_transforms),
+                update_predicted_orbit
+                    .after(sync_body_transforms)
+                    .after(recenter_on_ship),
                 update_hud,
                 handle_screenshot,
             ),
@@ -258,6 +270,9 @@ fn handle_input(
     }
     if keys.just_pressed(KeyCode::KeyH) {
         control.show_hud = !control.show_hud;
+    }
+    if keys.just_pressed(KeyCode::KeyO) {
+        control.show_orbit = !control.show_orbit;
     }
 }
 
@@ -420,6 +435,264 @@ fn update_camera(
     camera.look_at(ship_local, up);
 }
 
+/// Rotates the ship's visual to match `ShipControl::orientation`.
+///
+/// `sync_body_transforms` (engine) writes position+scale only and
+/// deliberately preserves rotation, so this demo-side system runs
+/// after it and is the sole writer of the ship visual's rotation.
+fn sync_ship_orientation(
+    control: Res<ShipControl>,
+    mut query: Query<(&BodyVisual, &mut Transform)>,
+) {
+    for (visual, mut transform) in &mut query {
+        if visual.kind == Kind::Ship {
+            transform.rotation = control.orientation;
+        }
+    }
+}
+
+/// Marks one of the predicted-orbit marker spheres; `index` is its
+/// position in the eccentric-anomaly sample order (0..64).
+#[derive(Component)]
+struct PredictedOrbit {
+    index: usize,
+}
+
+/// Shared mesh/material for all orbit markers, built once on first use.
+#[derive(Resource)]
+struct OrbitMarkerAssets {
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+}
+
+/// Pure two-body orbit prediction: returns `ORBIT_POINT_COUNT` local-frame
+/// points for the ship's ellipse about `central` (fixed central mass,
+/// `mu = G * central.mass`), or `None` if the relative state is not a
+/// bound ellipse (hyperbolic/parabolic/degenerate).
+///
+/// Points are sampled by eccentric anomaly `E` in `[0, 2*pi)`, built in
+/// the perifocal frame (P = periapsis direction, Q = `h_hat x P`), then
+/// converted from barycentric to local frame via `origin.to_local`.
+fn predicted_orbit_points(
+    ship_pos: Vec3d,
+    ship_vel: Vec3d,
+    central_pos: Vec3d,
+    central_vel: Vec3d,
+    central_mass: f64,
+    origin: &FrameOrigin,
+) -> Option<Vec<Vec3>> {
+    let mu = G * central_mass;
+    if !(mu.is_finite() && mu > 0.0) {
+        return None;
+    }
+    let r_vec = ship_pos - central_pos;
+    let v_vec = ship_vel - central_vel;
+    let r = r_vec.length();
+    if !(r.is_finite() && r > 0.0) {
+        return None;
+    }
+    let h_vec = r_vec.cross(v_vec);
+    let h_mag = h_vec.length();
+    if !(h_mag.is_finite() && h_mag > 0.0) {
+        return None;
+    }
+    let energy = 0.5 * v_vec.length_squared() - mu / r;
+    if !energy.is_finite() || energy >= 0.0 {
+        return None; // unbound: no ellipse to sample
+    }
+    let a = -mu / (2.0 * energy);
+    if !(a.is_finite() && a > 0.0) {
+        return None;
+    }
+    let h_hat = h_vec / h_mag;
+    // Eccentricity vector: points at periapsis, magnitude = e.
+    let e_vec = v_vec.cross(h_vec) / mu - r_vec / r;
+    let e = e_vec.length();
+    if !e.is_finite() || e >= 1.0 {
+        return None;
+    }
+    let p_dir = if e > 1.0e-8 {
+        e_vec / e
+    } else {
+        // Near-circular: periapsis is undefined; anchor P on the
+        // current relative position so E = 0 lands on the ship.
+        r_vec / r
+    };
+    let q_dir = h_hat.cross(p_dir);
+    let q_dir = if q_dir.length_squared() > 0.0 {
+        q_dir.normalize()
+    } else {
+        return None;
+    };
+    let sqrt_term = (1.0 - e * e).max(0.0).sqrt();
+    let mut points = Vec::with_capacity(ORBIT_POINT_COUNT);
+    for i in 0..ORBIT_POINT_COUNT {
+        let anomaly = 2.0 * std::f64::consts::PI * i as f64 / ORBIT_POINT_COUNT as f64;
+        let x_pf = a * (anomaly.cos() - e);
+        let y_pf = a * sqrt_term * anomaly.sin();
+        let barycentric = central_pos + p_dir * x_pf + q_dir * y_pf;
+        points.push(origin.to_local(barycentric));
+    }
+    Some(points)
+}
+
+/// Draws the ship's predicted two-body orbit about its nearest massive
+/// body (excluding the ship itself; mass > `MIN_GRAVITATING_MASS`).
+///
+/// Line rendering: Bevy 0.20's `examples/3d/lines.rs` builds a
+/// `LineStrip` mesh but pairs it with a custom `Material` whose
+/// fragment shader is an external asset
+/// (`assets/shaders/line_material.wesl`) loaded via `MaterialPlugin`.
+/// This demo may only edit `main.rs`, so that asset cannot be added,
+/// and the custom material/shader cannot be verified headlessly.
+/// Fallback (per task brief): 64 tiny unlit emissive spheres along the
+/// orbit, each labelled `PredictedOrbit`. A pooled set of marker
+/// entities is updated in place; missing ones are spawned, excess ones
+/// despawned, and all are despawned when the O toggle is off or no
+/// bound orbit exists.
+fn update_predicted_orbit(
+    mut commands: Commands,
+    state: Res<PhysicsState>,
+    origin: Res<FrameOrigin>,
+    control: Res<ShipControl>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    assets: Option<Res<OrbitMarkerAssets>>,
+    mut markers: Query<(Entity, &mut Transform, &PredictedOrbit)>,
+) {
+    let ship = state
+        .world
+        .bodies
+        .iter()
+        .find(|b| b.kind == Kind::Ship);
+    let central = ship.and_then(|ship| {
+        state
+            .world
+            .bodies
+            .iter()
+            .filter(|b| b.id != ship.id && b.mass > MIN_GRAVITATING_MASS)
+            .min_by(|a, b| {
+                let da = (a.position - ship.position).length_squared();
+                let db = (b.position - ship.position).length_squared();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    let points = if control.show_orbit {
+        central.and_then(|central| {
+            ship.map(|ship| {
+                predicted_orbit_points(
+                    ship.position,
+                    ship.velocity,
+                    central.position,
+                    central.velocity,
+                    central.mass,
+                    &origin,
+                )
+            })
+            .flatten()
+        })
+    } else {
+        None
+    };
+    let Some(points) = points else {
+        for (entity, _, _) in &mut markers {
+            commands.entity(entity).despawn();
+        }
+        return;
+    };
+    let Some(assets) = assets else {
+        // First enabled frame: build the shared marker assets once;
+        // markers spawn on the next frame.
+        let mesh = match Sphere::new(1.0).mesh().ico(2) {
+            Ok(mesh) => meshes.add(mesh),
+            Err(_) => meshes.add(Sphere::new(1.0).mesh().uv(12, 8)),
+        };
+        commands.insert_resource(OrbitMarkerAssets {
+            mesh,
+            material: materials.add(StandardMaterial {
+                base_color: Color::srgb(0.2, 1.0, 0.9),
+                unlit: true,
+                ..default()
+            }),
+        });
+        return;
+    };
+    // Marker radius: a small fraction of the farthest sample's
+    // distance from the local origin, floored and capped so markers
+    // stay findable at any orbit size.
+    let a = points
+        .iter()
+        .map(|p| p.length())
+        .fold(0.0f32, f32::max);
+    let radius = (a * 0.004).clamp(1000.0, 1.0e6);
+    let mut seen = std::collections::HashSet::new();
+    for (entity, mut transform, marker) in &mut markers {
+        if marker.index < points.len() {
+            seen.insert(marker.index);
+            transform.translation = points[marker.index];
+            transform.scale = Vec3::splat(radius);
+            transform.rotation = Quat::IDENTITY;
+        } else {
+            commands.entity(entity).despawn();
+        }
+    }
+    for index in 0..points.len() {
+        if !seen.contains(&index) {
+            commands.spawn((
+                PredictedOrbit { index },
+                Mesh3d(assets.mesh.clone()),
+                MeshMaterial3d(assets.material.clone()),
+                Transform::from_translation(points[index]).with_scale(Vec3::splat(radius)),
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circular_orbit_points_stay_at_orbital_radius() {
+        let mass = 1.0e27;
+        let radius = 1.0e8;
+        let circular_speed = (G * mass / radius).sqrt();
+        let origin = FrameOrigin::default();
+        let points = predicted_orbit_points(
+            Vec3d::new(radius, 0.0, 0.0),
+            Vec3d::new(0.0, circular_speed, 0.0),
+            Vec3d::ZERO,
+            Vec3d::ZERO,
+            mass,
+            &origin,
+        )
+        .expect("circular orbit must be bound");
+        assert_eq!(points.len(), ORBIT_POINT_COUNT);
+        for p in &points {
+            assert!(
+                (p.length() - radius as f32).abs() < radius as f32 * 1.0e-4,
+                "point {p:?} not at orbital radius"
+            );
+        }
+        // E = 0 anchors on the ship for the near-circular case.
+        assert!((points[0] - Vec3::new(radius as f32, 0.0, 0.0)).length() < 1.0);
+    }
+
+    #[test]
+    fn hyperbolic_state_has_no_predicted_orbit() {
+        let origin = FrameOrigin::default();
+        assert!(predicted_orbit_points(
+            Vec3d::new(1.0e8, 0.0, 0.0),
+            Vec3d::new(0.0, 1.0e6, 0.0), // far above escape speed
+            Vec3d::ZERO,
+            Vec3d::ZERO,
+            1.0e27,
+            &origin,
+        )
+        .is_none());
+    }
+}
+
 fn update_hud(
     time: Res<Time>,
     state: Res<PhysicsState>,
@@ -460,7 +733,7 @@ fn update_hud(
     text.0 = format!(
         "Stellar pocket system - bodies: {}  warp: {}x  {}\n\
          speed rel. to {}: {:.0} m/s (barycentric {:.0} m/s, {:.4} c)  sim t: {:.0} s\n\
-         Click: capture mouse   W/S/A/D/R/F: thrust   Shift: boost   1-4: warp   P: pause",
+         Click: capture mouse   W/S/A/D/R/F: thrust   Shift: boost   1-4: warp   P: pause   O: orbit lines on/off",
         state.world.bodies.len(),
         config.warp,
         if config.paused { "PAUSED" } else { "" },

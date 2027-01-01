@@ -797,7 +797,7 @@ mod tests {
             .query_filtered::<(&Transform, Option<&DockedBy>), With<BodyVisual>>()
             .iter(app.world())
             .find(|(t, _)| t.translation == origin.to_local(parent_pos + residual))
-            .map(|(t, d)| (t.translation, d.map(|d| *d)))
+            .map(|(t, d)| (t.translation, d.copied()))
             .expect("docked ship visual at residual pose");
         assert_eq!(translation, origin.to_local(parent_pos + residual));
         assert_eq!(docked, Some(DockedBy(BodyId(1))));

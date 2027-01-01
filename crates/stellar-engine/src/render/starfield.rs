@@ -8,8 +8,10 @@
 //! `unlit`, fog-disabled [`StandardMaterial`]. The texture is generated
 //! procedurally at startup — black sky with a few thousand deterministic
 //! stars drawn as a 1-px core (the brightest get a 2x2 px soft-falloff
-//! block), with magnitude variation in brightness *and* footprint plus a
-//! blue/white/warm tint — so no asset files are needed and the field is
+//! block), with magnitude variation in brightness *and* footprint, a
+//! Milky Way density enhancement along a seed-derived great circle, and
+//! colours from a stellar temperature (spectral-class) ladder rather
+//! than random tints — so no asset files are needed and the field is
 //! reproducible from a seed (see [`generate_starfield_texture`]). On a
 //! large sphere a single texel is a few screen pixels, so 3x3/5x5 px
 //! discs read as fuzzy blobs; 1-px cores with a 2x2 maximum footprint
@@ -67,6 +69,31 @@ pub const DEFAULT_TEXTURE_HEIGHT: u32 = 1024;
 /// Number of stars drawn into the default texture.
 pub const DEFAULT_STAR_COUNT: usize = 8_000;
 
+/// Brightest apparent magnitude drawn (lower = brighter).
+pub const MAG_MIN: f32 = 0.0;
+/// Faintest apparent magnitude drawn.
+pub const MAG_MAX: f32 = 6.0;
+/// Slope of the star-count power law, `dN/dm ∝ 10^(SLOPE * m)`: the
+/// classic ~0.4-0.6 counts slope, so faint stars vastly outnumber
+/// bright ones. Sampling inverts the cumulative of this law rather
+/// than drawing brightness uniformly.
+const MAG_COUNT_SLOPE: f32 = 0.4;
+/// Magnitudes at or below this get the 2x2 px falloff footprint;
+/// fainter stars are 1-px cores only.
+const BRIGHT_MAGNITUDE_CUTOFF: f32 = 2.0;
+/// Fraction of stars placed on/near the Milky Way great circle
+/// (the rest are uniform over the sphere).
+pub const MILKY_WAY_FRACTION: f32 = 0.45;
+/// Half-width of the Milky Way band, in radians.
+const MILKY_WAY_WIDTH: f32 = 0.18;
+/// Brightening (in magnitudes) applied to band stars: the band is
+/// intrinsically brighter than the background field.
+const BAND_BRIGHTENING: f32 = 0.5;
+/// Fraction of band stars lying behind a dust lane.
+const DUST_FRACTION: f32 = 0.25;
+/// Dimming (in magnitudes) applied to dust-lane stars (plus reddening).
+const DUST_DIMMING: f32 = 1.2;
+
 /// Marker for the starfield entity.
 #[derive(Component, Debug)]
 pub struct Starfield;
@@ -110,40 +137,213 @@ impl SplitMix64 {
     }
 }
 
+/// Stellar spectral class with a representative effective temperature
+/// and RGB tint, ordered hot (O) to cool (M). Brighter (lower-
+/// magnitude) stars draw hotter classes, fainter stars cooler ones —
+/// the main-sequence trend — so temperature falls monotonically as
+/// magnitude rises.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpectralClass {
+    pub label: &'static str,
+    pub temperature_k: f32,
+    pub rgb: (f32, f32, f32),
+}
+
+/// Spectral class for an apparent magnitude. Thresholds run from the
+/// hottest O stars at the bright end to the cool M dwarfs (which
+/// dominate any faint-star sample) at the faint end.
+pub fn spectral_class_for_magnitude(magnitude: f32) -> SpectralClass {
+    match magnitude {
+        m if m < 0.8 => SpectralClass {
+            label: "O",
+            temperature_k: 40_000.0,
+            rgb: (0.55, 0.68, 1.00),
+        },
+        m if m < 1.5 => SpectralClass {
+            label: "B",
+            temperature_k: 12_000.0,
+            rgb: (0.70, 0.82, 1.00),
+        },
+        m if m < 2.3 => SpectralClass {
+            label: "A",
+            temperature_k: 9_500.0,
+            rgb: (0.84, 0.90, 1.00),
+        },
+        m if m < 3.2 => SpectralClass {
+            label: "F",
+            temperature_k: 7_200.0,
+            rgb: (0.96, 0.97, 1.00),
+        },
+        m if m < 4.2 => SpectralClass {
+            label: "G",
+            temperature_k: 5_800.0,
+            rgb: (1.00, 0.93, 0.83),
+        },
+        m if m < 5.2 => SpectralClass {
+            label: "K",
+            temperature_k: 4_400.0,
+            rgb: (1.00, 0.81, 0.62),
+        },
+        _ => SpectralClass {
+            label: "M",
+            temperature_k: 3_200.0,
+            rgb: (1.00, 0.68, 0.47),
+        },
+    }
+}
+
+/// Inverse-CDF sample of the magnitude power law `dN/dm ∝ 10^(SLOPE*m)`
+/// on `[MAG_MIN, MAG_MAX]`: `u` uniform in `[0, 1)` maps to a magnitude
+/// with far more faint than bright draws.
+pub fn magnitude_from_uniform(u: f32) -> f32 {
+    let u = u.clamp(0.0, 0.999_999);
+    let lo = 10f32.powf(MAG_COUNT_SLOPE * MAG_MIN);
+    let hi = 10f32.powf(MAG_COUNT_SLOPE * MAG_MAX);
+    (lo + u * (hi - lo)).log10() / MAG_COUNT_SLOPE
+}
+
+/// Peak pixel intensity (45-255) for a magnitude, from relative flux
+/// `10^(-0.4 * m)`: the brightest stars saturate, the faint majority
+/// cluster just above the floor with small but visible gradations.
+pub fn intensity_for_magnitude(magnitude: f32) -> f32 {
+    45.0 + 210.0 * 10f32.powf(-0.4 * (magnitude - MAG_MIN))
+}
+
+/// Unit normal of the Milky Way great circle for a seed. Derived from
+/// a separate PRNG stream keyed off the seed alone, so the band's
+/// orientation is deterministic and independent of star count/size.
+pub fn milky_way_normal(seed: u64) -> Vec3 {
+    let mut rng = SplitMix64(seed.wrapping_add(0x6A09_4797_B97C_97F4));
+    loop {
+        let v = Vec3::new(
+            rng.next_f32() * 2.0 - 1.0,
+            rng.next_f32() * 2.0 - 1.0,
+            rng.next_f32() * 2.0 - 1.0,
+        );
+        if v.length_squared() > 1e-6 {
+            return v.normalize();
+        }
+    }
+}
+
+/// Orthonormal basis `(u, v)` spanning the great circle whose normal
+/// is `normal`.
+fn great_circle_basis(normal: Vec3) -> (Vec3, Vec3) {
+    let helper = if normal.y.abs() < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let u = helper.cross(normal).normalize();
+    let v = normal.cross(u).normalize();
+    (u, v)
+}
+
+/// Triangular variate in `[-1, 1]` (sum of two uniforms shifted):
+/// peaked at 0, so band offsets concentrate near the great circle.
+fn triangular_offset(rng: &mut SplitMix64) -> f32 {
+    rng.next_f32() + rng.next_f32() - 1.0
+}
+
+/// Direction (unit vector) for an equirect pixel centre. Inverse of
+/// [`pixel_from_direction`]; used by the band-density test.
+#[cfg(test)]
+fn direction_from_pixel(x: usize, y: usize, width: u32, height: u32) -> Vec3 {
+    let phi = (x as f32 + 0.5) / width as f32 * std::f32::consts::TAU;
+    let lat = (0.5 - (y as f32 + 0.5) / height as f32) * std::f32::consts::PI;
+    Vec3::new(lat.cos() * phi.cos(), lat.sin(), lat.cos() * phi.sin())
+}
+
+/// Pixel containing a direction, under the same equirect mapping as
+/// [`direction_from_pixel`].
+fn pixel_from_direction(dir: Vec3, width: u32, height: u32) -> (usize, usize) {
+    let lat = dir.y.clamp(-1.0, 1.0).asin();
+    let mut phi = dir.z.atan2(dir.x);
+    if phi < 0.0 {
+        phi += std::f32::consts::TAU;
+    }
+    (
+        (phi / std::f32::consts::TAU * width as f32) as usize % width as usize,
+        ((0.5 - lat / std::f32::consts::PI) * height as f32) as usize % height as usize,
+    )
+}
+
+/// Pixel for a Milky Way band star: a point on the great circle,
+/// displaced perpendicular to it by a triangular offset of width
+/// [`MILKY_WAY_WIDTH`] (and a smaller tangential offset).
+fn band_pixel(rng: &mut SplitMix64, width: u32, height: u32, normal: Vec3) -> (usize, usize) {
+    let (u, v) = great_circle_basis(normal);
+    let t = rng.next_f32() * std::f32::consts::TAU;
+    let base = u * t.cos() + v * t.sin();
+    let tangent = normal.cross(base).normalize();
+    let dir = (base
+        + normal * (triangular_offset(rng) * MILKY_WAY_WIDTH)
+        + tangent * (triangular_offset(rng) * MILKY_WAY_WIDTH * 0.7))
+        .normalize();
+    pixel_from_direction(dir, width, height)
+}
+
+/// Dust-lane reddening: red untouched, green and especially blue
+/// extinguished, so dust-affected stars read warmer/redder.
+fn apply_dust_reddening(rgb: (f32, f32, f32)) -> (f32, f32, f32) {
+    (rgb.0, rgb.1 * 0.85, rgb.2 * 0.60)
+}
+
 /// Generates the equirectangular starfield texture data (RGBA8).
 ///
 /// Pure and deterministic in `(width, height, star_count, seed)`: the
 /// same inputs always produce the same bytes, which the tests rely on.
 /// The background is black; each star is a 1-px core (a few bright,
 /// most faint) and the brightest stars additionally fill a 2x2 px block
-/// with soft falloff from the core, with a tint drawn from blue-white /
-/// white / warm. Footprint (1 px vs 2x2 px) plus peak intensity is the
-/// magnitude variation in size that a uniform single pixel cannot
-/// express, without the oversized 3x3/5x5 px blobs that filled the
-/// frame at 2048x1024.
+/// with soft falloff from the core. Magnitudes follow the star-count
+/// power law [`magnitude_from_uniform`] (faint stars dominate), and
+/// colours come from the temperature ladder
+/// [`spectral_class_for_magnitude`], not random tints. A fraction
+/// [`MILKY_WAY_FRACTION`] of stars lie in the Milky Way band along
+/// [`milky_way_normal`] for the seed: brighter on average, with a
+/// dust-lane subset dimmed and reddened. Footprint (1 px vs 2x2 px)
+/// plus peak intensity is the magnitude variation in size that a
+/// uniform single pixel cannot express, without the oversized
+/// 3x3/5x5 px blobs that filled the frame at 2048x1024.
 pub fn generate_starfield_data(width: u32, height: u32, star_count: usize, seed: u64) -> Vec<u8> {
     let mut data = vec![0u8; width as usize * height as usize * 4];
     if width == 0 || height == 0 {
         return data;
     }
     let mut rng = SplitMix64(seed);
+    let normal = milky_way_normal(seed);
     for _ in 0..star_count {
-        let x = (rng.next_f32() * width as f32) as usize % width as usize;
-        let y = (rng.next_f32() * height as f32) as usize % height as usize;
-        // Sharp brightness distribution: most stars faint, a few bright.
-        let brightness = rng.next_f32().powf(3.0);
-        let intensity = 60.0 + 195.0 * brightness;
-        let (r, g, b) = match rng.next_f32() {
-            v if v < 0.3 => (0.75, 0.85, 1.0), // blue-white
-            v if v < 0.7 => (1.0, 1.0, 1.0),   // white
-            _ => (1.0, 0.9, 0.7),              // warm
+        let in_band = rng.next_f32() < MILKY_WAY_FRACTION;
+        let (x, y) = if in_band {
+            band_pixel(&mut rng, width, height, normal)
+        } else {
+            (
+                (rng.next_f32() * width as f32) as usize % width as usize,
+                (rng.next_f32() * height as f32) as usize % height as usize,
+            )
         };
+        let mut magnitude = magnitude_from_uniform(rng.next_f32());
+        let mut dusty = false;
+        if in_band {
+            magnitude -= BAND_BRIGHTENING;
+            if rng.next_f32() < DUST_FRACTION {
+                magnitude += DUST_DIMMING;
+                dusty = true;
+            }
+            magnitude = magnitude.clamp(MAG_MIN, MAG_MAX);
+        }
+        let class = spectral_class_for_magnitude(magnitude);
+        let (r, g, b) = if dusty {
+            apply_dust_reddening(class.rgb)
+        } else {
+            class.rgb
+        };
+        let intensity = intensity_for_magnitude(magnitude);
         // 1-px core for every star; the brightest additionally fill the
         // neighbouring 2x2 px block with soft falloff (core brightest,
-        // diagonal faintest). Brightness (from the magnitude
-        // distribution) therefore drives both peak intensity and
-        // apparent size, with a 2x2 px footprint at most.
-        let bright = brightness > 0.75;
+        // diagonal faintest). Magnitude therefore drives both peak
+        // intensity and apparent size, with a 2x2 px footprint at most.
+        let bright = magnitude <= BRIGHT_MAGNITUDE_CUTOFF;
         let offsets: &[(i32, i32, f32)] = if bright {
             &[(0, 0, 1.0), (1, 0, 0.45), (0, 1, 0.45), (1, 1, 0.25)]
         } else {
@@ -320,6 +520,118 @@ mod tests {
             lit <= 200 * 4,
             "footprint must be at most 2x2 px: lit={lit}"
         );
+    }
+
+    #[test]
+    fn magnitude_distribution_favours_dim_stars() {
+        // Power law dN/dm ∝ 10^(0.4 m): faint draws must dominate.
+        let n = 10_000;
+        let mut faint = 0;
+        let mut bright = 0;
+        for i in 0..n {
+            let m = magnitude_from_uniform((i as f32 + 0.5) / n as f32);
+            assert!(
+                (MAG_MIN..=MAG_MAX).contains(&m),
+                "magnitude {m} out of range"
+            );
+            if m > 4.0 {
+                faint += 1;
+            }
+            if m < 2.0 {
+                bright += 1;
+            }
+        }
+        assert!(faint > n / 2, "faint stars should dominate: {faint}/{n}");
+        assert!(
+            faint > 5 * bright,
+            "faint {faint} should dwarf bright {bright}"
+        );
+    }
+
+    #[test]
+    fn spectral_class_temperature_monotonic_with_magnitude() {
+        let mut prev_temp = f32::INFINITY;
+        let mut prev_blue_ratio = f32::INFINITY;
+        let mut first = None;
+        let mut last = None;
+        for i in 0..=60 {
+            let class = spectral_class_for_magnitude(i as f32 * 0.1);
+            assert!(
+                class.temperature_k <= prev_temp,
+                "temperature rose at mag {}: {}K after {prev_temp}K",
+                i as f32 * 0.1,
+                class.temperature_k
+            );
+            // Bluer (higher b/r) for hotter classes.
+            let blue_ratio = class.rgb.2 / class.rgb.0;
+            assert!(
+                blue_ratio <= prev_blue_ratio + 1e-6,
+                "blue ratio rose at mag {}: {blue_ratio} after {prev_blue_ratio}",
+                i as f32 * 0.1
+            );
+            prev_temp = class.temperature_k;
+            prev_blue_ratio = blue_ratio;
+            first.get_or_insert(class);
+            last = Some(class);
+        }
+        assert_eq!(first.unwrap().label, "O");
+        assert_eq!(last.unwrap().label, "M");
+    }
+
+    #[test]
+    fn dust_reddening_cools_colour() {
+        let (r, g, b) = apply_dust_reddening((0.84, 0.90, 1.00));
+        assert_eq!(r, 0.84);
+        assert!(g < 0.90 && b < 1.00, "dust must extinguish blue/green");
+        assert!(b / r < 1.00 / 0.84, "dust must lower the blue/red ratio");
+    }
+
+    #[test]
+    fn milky_way_band_density_exceeds_perpendicular() {
+        let (width, height) = (512u32, 256u32);
+        let seed = 0xC0FF_EE00u64;
+        let data = generate_starfield_data(width, height, 4_000, seed);
+        let normal = milky_way_normal(seed);
+        assert!((normal.length() - 1.0).abs() < 1e-6);
+        // Band: within 0.35 rad of the great circle. Perpendicular:
+        // within 0.35 rad of either band pole (±normal).
+        let band_sin = 0.35f32.sin();
+        let pole_cos = 0.35f32.cos();
+        let (mut band_lit, mut band_total) = (0usize, 0usize);
+        let (mut pole_lit, mut pole_total) = (0usize, 0usize);
+        for y in 0..height {
+            for x in 0..width {
+                let dir = direction_from_pixel(x as usize, y as usize, width, height);
+                let d = dir.dot(normal).abs();
+                let lit = {
+                    let i = (y as usize * width as usize + x as usize) * 4;
+                    data[i] > 0 || data[i + 1] > 0 || data[i + 2] > 0
+                };
+                if d < band_sin {
+                    band_total += 1;
+                    band_lit += lit as usize;
+                } else if d > pole_cos {
+                    pole_total += 1;
+                    pole_lit += lit as usize;
+                }
+            }
+        }
+        assert!(
+            band_total > 1_000 && pole_total > 100,
+            "regions too small: band={band_total} pole={pole_total}"
+        );
+        let band_density = band_lit as f32 / band_total as f32;
+        let pole_density = pole_lit as f32 / pole_total as f32;
+        assert!(
+            band_density > 1.5 * pole_density,
+            "band density {band_density} not > 1.5x perpendicular {pole_density} (lit {band_lit}/{band_total} vs {pole_lit}/{pole_total})"
+        );
+    }
+
+    #[test]
+    fn milky_way_normal_is_seed_deterministic() {
+        assert_eq!(milky_way_normal(42), milky_way_normal(42));
+        assert_ne!(milky_way_normal(42), milky_way_normal(43));
     }
 
     #[test]

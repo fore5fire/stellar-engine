@@ -817,6 +817,7 @@ mod tests {
         StepConfig {
             integrator: Integrator::Yoshida4,
             softening: 1.0,
+            pn: false,
         }
     }
 
@@ -991,6 +992,7 @@ mod tests {
         let cfg = StepConfig {
             integrator: Integrator::Leapfrog2,
             softening: 42.5,
+            pn: false,
         };
 
         let snapshot = Snapshot {

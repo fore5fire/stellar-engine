@@ -12,7 +12,9 @@
 //!    drifts past the threshold. Body visuals, star lights and the
 //!    starfield follow automatically.
 
+pub mod atmosphere;
 pub mod body_render;
+pub mod comet;
 pub mod frame_origin;
 pub mod frames;
 pub mod lighting;

@@ -437,6 +437,8 @@ enum CameraLodInfo {
 
 // `Without<BodyVisual>`: sync_body_transforms also mutably queries
 // `Transform` on BodyVisuals, so the camera query must be disjoint.
+// The nested Query type is idiomatic Bevy; an alias would hide it.
+#[allow(clippy::type_complexity)]
 fn first_camera(
     cameras: &Query<(&Transform, &Projection), (With<Camera3d>, Without<BodyVisual>)>,
 ) -> Option<CameraLodInfo> {
@@ -521,6 +523,9 @@ fn observe_lod_tier(
 /// one over existing visuals, both small for the intended N).
 /// Bevy systems take one parameter per resource/query; that is idiomatic.
 #[allow(clippy::too_many_arguments)]
+// Bevy system parameters: one per resource/query is idiomatic; the
+// nested Query type is clearer inline than behind an alias.
+#[allow(clippy::type_complexity)]
 pub fn reconcile_body_visuals(
     mut commands: Commands,
     state: Option<Res<PhysicsState>>,
@@ -635,6 +640,7 @@ pub fn reconcile_body_visuals(
 /// only when the resolved mesh differs from the current one, so a
 /// stable tier costs no asset churn — the cached per-tier meshes are
 /// never rebuilt here.
+#[allow(clippy::type_complexity)]
 pub fn sync_body_transforms(
     state: Option<Res<PhysicsState>>,
     origin: Res<FrameOrigin>,

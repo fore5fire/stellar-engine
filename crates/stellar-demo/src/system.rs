@@ -182,7 +182,10 @@ const STARS: &[(&str, f64, f64)] = &[
 const BINARY_ECCENTRICITY: f64 = 0.15;
 
 /// Ship parking-orbit distance in units of the innermost planet's radius.
-const SHIP_ORBIT_RADII: f64 = 2.5;
+/// 6.0 (not 2.5) so the parking planet subtends ~22 deg instead of
+/// ~44 deg and reads as a shaded sphere with a terminator in the
+/// opening frame rather than filling the vertical FOV.
+const SHIP_ORBIT_RADII: f64 = 6.0;
 
 /// Build the full pocket solar system. Deterministic (seed 42).
 pub fn build_pocket_system() -> PhysicsWorld {

@@ -22,6 +22,7 @@ use stellar_engine::physics::{BodyId, Kind, StepConfig, Vec3d};
 use stellar_engine::render::{
     BodyRenderPlugin, FrameOrigin, LightingPlugin, PhysicsState, StarfieldPlugin,
     body_render::sync_body_transforms,
+    lighting::{StarLightProfile, StarLightProfiles},
 };
 use system::{build_pocket_system, recommended_softening};
 
@@ -82,6 +83,49 @@ fn main() {
         .find(|b| b.kind == Kind::Ship)
         .expect("system defines a ship");
     let (spawn_position, spawn_velocity) = (ship.position, ship.velocity);
+    // Opening composition: aim ship forward (+Z in the attitude frame)
+    // from the ship toward its parking-orbit planet. All orbits lie in
+    // the ecliptic (X-Y plane), so IDENTITY attitude would put the
+    // chase camera looking along +Z, ~90 deg off every body. The
+    // parking planet is the planet closest to the barycentre
+    // (smallest semi-major axis: Veyra, PLANETS[0] in system.rs, the
+    // planet the ship was placed relative to). The direction is
+    // computed in f64 barycentric space, then converted component-wise
+    // to Bevy's f32 Vec3 and normalised before the arc rotation.
+    let spawn_orientation = world
+        .bodies
+        .iter()
+        .filter(|b| b.kind == Kind::Planet)
+        .min_by(|a, b| {
+            a.position
+                .length_squared()
+                .partial_cmp(&b.position.length_squared())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|planet| {
+            let d = planet.position - ship.position;
+            if d.length_squared() <= 0.0 {
+                return Quat::IDENTITY;
+            }
+            let dir_bevy = Vec3::new(d.x as f32, d.y as f32, d.z as f32).normalize();
+            if dir_bevy.is_finite() {
+                Quat::from_rotation_arc(Vec3::Z, dir_bevy)
+            } else {
+                Quat::IDENTITY
+            }
+        })
+        .unwrap_or(Quat::IDENTITY);
+    // Per-star light profiles (docs/lighting-spec.md §2.2), keyed by
+    // BodyId and matched by name so insertion order cannot matter.
+    let mut star_profiles = StarLightProfiles::default();
+    for star in world.bodies.iter().filter(|b| b.kind == Kind::Star) {
+        let profile = match star.name.as_str() {
+            "Astraea" => StarLightProfile::astraea(),
+            "Vesper" => StarLightProfile::vesper(),
+            _ => StarLightProfile::fallback(star.radius),
+        };
+        star_profiles.insert(star.id, profile);
+    }
 
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -99,6 +143,7 @@ fn main() {
             ..default()
         }))
         .insert_resource(PhysicsState::new(world))
+        .insert_resource(star_profiles)
         .insert_resource(SimConfig {
             step: StepConfig {
                 softening,
@@ -109,7 +154,7 @@ fn main() {
             accumulator: 0.0,
         })
         .insert_resource(ShipControl {
-            orientation: Quat::IDENTITY,
+            orientation: spawn_orientation,
             spawn_position,
             spawn_velocity,
             mouse_captured: false,
@@ -366,8 +411,8 @@ fn update_camera(
     let ship_local = origin.to_local(ship.position);
     // Chase camera: 90 m behind (ship forward is +Z), 25 m above and
     // 10 m to the right (over-the-shoulder). The ship's visual is
-    // radius*0.6 = 12 m, so 90 m back frames it at ~7 visual radii
-    // instead of filling the frame with a 40 m flat face.
+    // radius*0.25 = 5 m, so 90 m back frames it small instead of
+    // filling the frame with one flat face.
     let forward = control.orientation * Vec3::Z;
     let up = control.orientation * Vec3::Y;
     let right = control.orientation * Vec3::X;

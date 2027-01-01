@@ -1,109 +1,344 @@
-//! Multi-star directional lighting and camera post-processing.
+//! Multi-star directional lighting and camera post-processing
+//! (docs/lighting-spec.md v0.1, ADR-0005).
 //!
 //! # Lighting model
 //!
 //! Every [`Kind::Star`] body in [`PhysicsState`] gets one
-//! [`DirectionalLight`] ([`sync_star_lights`], Update). A directional
-//! light in Bevy shines along the negative Z axis of its `Transform`, so
-//! each frame the light's rotation is set with
-//! [`Transform::looking_to`] pointing from the star's local position
-//! toward the primary camera's local position. The light entity itself
-//! stays at the local origin — only its orientation carries the
-//! star -> camera direction, exactly as for a real distant source.
+//! [`DirectionalLight`] ([`sync_star_lights`], Update). Each star has an
+//! authored [`StarLightProfile`] (luminous intensity in candela, colour,
+//! HDR emissive) stored in the [`StarLightProfiles`] resource, populated
+//! by the game layer from system data — never derived from `BodyId`
+//! parity. Unprofiled stars use a radius-squared fallback profile.
 //!
-//! Illuminance and colour are data-driven from the star body, not
-//! hard-coded positions: [`illuminance_for_star`] scales a configurable
-//! base by the star's radius squared (a bigger star presents more flux
-//! at the same distance), clamped to a sane range, and
-//! [`star_light_color`] picks a deterministic hot/cool tint from the
-//! body's id. Distance falloff is *not* applied: a directional light has
-//! no distance attenuation, and faking 1/d^2 over system scales would
-//! crush distant-star light to zero in f32. Games that need falloff
-//! should use point lights for close encounters instead.
+//! Per frame, for each star at barycentric f64 distance `r` from the
+//! sample point (the ship/focus body, or `origin + camera local`
+//! reconstructed in f64 when there is no focus body):
 //!
-//! Shadows are disabled for all star lights: with several stars,
-//! shadow-casting directional lights multiply cost for little benefit in
-//! an open-space scene (documented approximation, not an oversight).
+//! ```text
+//! E = clamp(I_v / max(r, star_radius)^2, 1.0, 2.0e6)   // lux
+//! ```
 //!
-//! A very low [`GlobalAmbientLight`] is inserted so night sides are
-//! visible but stars remain the dominant light source.
+//! Direction is computed in f64 as `normalize(sample - star.position)`
+//! before casting to f32, then applied with
+//! [`Transform::look_to`] (the light shines along its -Z axis, i.e.
+//! star -> scene). Degenerate/non-finite directions keep the previous
+//! orientation. All bodies share the focus distance/direction: a
+//! documented v0.1 approximation (see the spec §1.1).
+//!
+//! # Shadows and presets
+//!
+//! [`LightingQuality`] (default Medium) and [`LightingPlatformCaps`]
+//! resolve through [`resolve_preset`] to the spec §4 table: Medium
+//! gives exactly one shadow-casting light (the dominant star by
+//! computed illuminance, re-evaluated every frame), a 1024 shadow map,
+//! and 2 cascades natively (1 on WebGL2/wasm32); Low casts no shadows;
+//! High (native only) casts from both stars at 2048 with 4+1 cascades.
 //!
 //! # Camera post settings
 //!
-//! [`ensure_camera_post_settings`] (Update) applies the engine's
-//! default look to every `Camera3d` that lacks the components:
-//! `Bloom::NATURAL`, `Tonemapping::AcesFitted` (ACES-style; chosen over
-//! the LUT-based `TonyMcMapface` default so it works without the
-//! `tonemapping_luts` feature), and an `Exposure` derived from
-//! [`StarLightSettings::camera`] via
-//! `Exposure::from_physical_camera` (the pattern from Bevy 0.20's
-//! `lighting.rs` example). HDR emissive star discs are produced by
-//! [`super::body_render`]'s star materials, which bloom picks up.
-//! Cameras that already carry any of these components are left alone, so
-//! a game can override the look per camera.
+//! [`ensure_camera_post_settings`] applies the spec §2.3/§2.6 look to
+//! every `Camera3d` that lacks the components: explicit [`Hdr`],
+//! `Tonemapping::AcesFitted`, fixed `Exposure { ev100: 15.0 }`
+//! (`Exposure::SUNLIGHT` — *never* `from_physical_camera` with the
+//! f/1 default, which is EV100 ≈ 6.97 and ~256x too bright for 100k
+//! lux), and a thresholded additive [`Bloom`] (threshold 1.5, so only
+//! HDR star discs bloom). Existing components are never overwritten.
+//!
+//! Ambient is a cool-blue [`GlobalAmbientLight`] at 250 cd/m²
+//! (spec §2.5), visible as a night-side fill at EV15.
 
-use bevy::camera::{Exposure, PhysicalCameraParameters};
+use std::collections::HashMap;
+
+use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap};
+use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
-use bevy::post_process::bloom::Bloom;
+use bevy::render::view::Msaa;
 
-use crate::physics::{BodyId, Kind};
+use crate::physics::{BodyId, Kind, Vec3d as DVec3};
 use crate::render::body_render::PhysicsState;
 use crate::render::frame_origin::FrameOrigin;
 
-/// Tunables for star lighting and camera exposure. Inserted by
-/// [`LightingPlugin`] if absent; games may replace it before first
-/// update.
-#[derive(Resource, Clone, Copy)]
+/// Illuminance clamp bounds (lux), spec §1.1: f32-safe range.
+pub const E_MIN_LUX: f64 = 1.0;
+pub const E_MAX_LUX: f64 = 2.0e6;
+
+/// Authored presentation profile for one star (spec §2).
+///
+/// `luminous_intensity_cd` is the isotropic luminous intensity `I_v` in
+/// candela: directional illuminance at distance `r` is `I_v / r^2` lux.
+/// `emissive` is the HDR linear radiance used for the star's lit
+/// [`StandardMaterial`] (spec §2.7); it is only meaningful on a lit
+/// material — the unlit PBR branch ignores emissive entirely.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct StarLightProfile {
+    pub luminous_intensity_cd: f64,
+    pub color: Color,
+    pub emissive: LinearRgba,
+}
+
+impl StarLightProfile {
+    /// Astraea, the hot dominant star (spec §2.2).
+    pub const fn astraea() -> Self {
+        Self {
+            luminous_intensity_cd: 7.5e21,
+            color: Color::srgb(0.82, 0.90, 1.00),
+            emissive: LinearRgba::rgb(1.7e5, 2.0e5, 2.4e5),
+        }
+    }
+
+    /// Vesper, the cool companion (spec §2.2).
+    pub const fn vesper() -> Self {
+        Self {
+            luminous_intensity_cd: 1.5e21,
+            color: Color::srgb(1.00, 0.72, 0.45),
+            emissive: LinearRgba::rgb(1.4e5, 0.7e5, 0.3e5),
+        }
+    }
+
+    /// Fallback for a star with no authored profile (spec §2.1):
+    /// `I_v = 7.5e21 * (radius / 6.0e6 m)^2` cd, neutral 5800 K tint,
+    /// generic HDR emissive scaled by the same radius factor.
+    pub fn fallback(radius_m: f64) -> Self {
+        let factor = if radius_m.is_finite() && radius_m > 0.0 {
+            (radius_m / 6.0e6).powi(2)
+        } else {
+            1.0
+        };
+        Self {
+            luminous_intensity_cd: 7.5e21 * factor,
+            color: Color::srgb(1.00, 0.96, 0.88),
+            emissive: LinearRgba::rgb(1.5e5, 1.7e5, 1.9e5) * factor as f32,
+        }
+    }
+}
+
+/// Per-star profiles keyed by [`BodyId`], populated by the game layer.
+/// Lookup is by id only — two insertion orders give identical profiles.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct StarLightProfiles {
+    by_id: HashMap<BodyId, StarLightProfile>,
+}
+
+impl StarLightProfiles {
+    pub fn insert(&mut self, id: BodyId, profile: StarLightProfile) {
+        self.by_id.insert(id, profile);
+    }
+
+    pub fn get(&self, id: BodyId) -> Option<&StarLightProfile> {
+        self.by_id.get(&id)
+    }
+
+    /// Authored profile for `id`, or the radius-squared fallback when
+    /// the star is unprofiled.
+    pub fn profile_for(&self, id: BodyId, radius_m: f64) -> StarLightProfile {
+        self.by_id
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| StarLightProfile::fallback(radius_m))
+    }
+}
+
+/// Illuminance (lux) of `profile` at barycentric `distance_m` from a
+/// star of `star_radius_m`: `I_v / max(r, radius)^2`, clamped to
+/// [`E_MIN_LUX`]/[`E_MAX_LUX`]. Non-finite distances clamp to
+/// [`E_MAX_LUX`] (never NaN); zero/tiny distances use the star radius.
+pub fn illuminance_at(profile: &StarLightProfile, distance_m: f64, star_radius_m: f64) -> f32 {
+    if !distance_m.is_finite() {
+        return E_MAX_LUX as f32;
+    }
+    let r = distance_m.max(star_radius_m).max(1.0);
+    let e = profile.luminous_intensity_cd / (r * r);
+    e.clamp(E_MIN_LUX, E_MAX_LUX) as f32
+}
+
+/// Star -> sample direction as an f32 [`Vec3`], normalised in f64
+/// before the cast (ADR-0002 §7). `None` when the vector is zero or
+/// non-finite (caller keeps the previous orientation).
+pub fn star_light_direction(sample_f64: DVec3, star_position_f64: DVec3) -> Option<Vec3> {
+    let d = sample_f64 - star_position_f64;
+    if !d.is_finite() {
+        return None;
+    }
+    let len = d.length();
+    if !(len > 0.0) || !len.is_finite() {
+        return None;
+    }
+    let dir = Vec3::new(d.x as f32 / len as f32, d.y as f32 / len as f32, d.z as f32 / len as f32);
+    if dir.is_finite() && dir.length_squared() > f32::EPSILON {
+        Some(dir.normalize())
+    } else {
+        None
+    }
+}
+
+/// Dominant star: highest illuminance; ties break by larger radius,
+/// then lower [`BodyId`]. Input rows are `(id, radius_m, illuminance)`.
+pub fn select_dominant_star(candidates: &[(BodyId, f64, f32)]) -> Option<BodyId> {
+    candidates
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            a.2.partial_cmp(&b.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| b.0.cmp(&a.0)) // lower id wins on a full tie
+        })
+        .map(|(id, _, _)| id)
+}
+
+/// Render-quality preset (spec §4). Medium is the v0.1 default.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LightingQuality {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+/// Platform capability caps for preset resolution (spec §3.2/§4).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LightingPlatformCaps {
+    pub webgl2: bool,
+}
+
+impl LightingPlatformCaps {
+    pub fn native() -> Self {
+        Self {
+            webgl2: cfg!(target_arch = "wasm32"),
+        }
+    }
+}
+
+/// Effective lighting configuration after applying the quality preset
+/// and platform caps (spec §4). Pure: [`resolve_preset`] is testable
+/// headlessly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedLighting {
+    /// Effective quality (High maps to Medium on WebGL2).
+    pub quality: LightingQuality,
+    pub shadow_map_size: usize,
+    /// Number of shadow-casting lights (0, 1, or 2).
+    pub shadow_caster_count: usize,
+    pub dominant_cascades: usize,
+    pub secondary_cascades: usize,
+    pub dominant_max_distance: f32,
+    pub secondary_max_distance: f32,
+    pub bloom_max_mip_dimension: u32,
+    pub bloom_intensity: f32,
+    pub msaa: Msaa,
+}
+
+pub fn resolve_preset(quality: LightingQuality, caps: LightingPlatformCaps) -> ResolvedLighting {
+    let effective = if caps.webgl2 && matches!(quality, LightingQuality::High) {
+        LightingQuality::Medium
+    } else {
+        quality
+    };
+    match effective {
+        LightingQuality::Low => ResolvedLighting {
+            quality: effective,
+            shadow_map_size: 1024, // irrelevant: no casters
+            shadow_caster_count: 0,
+            dominant_cascades: 1,
+            secondary_cascades: 0,
+            dominant_max_distance: 2.0e6,
+            secondary_max_distance: 2.0e6,
+            bloom_max_mip_dimension: 256,
+            bloom_intensity: 0.15,
+            msaa: Msaa::Off,
+        },
+        LightingQuality::Medium => ResolvedLighting {
+            quality: effective,
+            shadow_map_size: 1024,
+            shadow_caster_count: 1,
+            dominant_cascades: if caps.webgl2 { 1 } else { 2 },
+            secondary_cascades: 0,
+            dominant_max_distance: 2.0e6,
+            secondary_max_distance: 2.0e6,
+            bloom_max_mip_dimension: 512,
+            bloom_intensity: 0.25,
+            msaa: Msaa::Off,
+        },
+        LightingQuality::High => ResolvedLighting {
+            quality: effective,
+            shadow_map_size: 2048,
+            shadow_caster_count: 2,
+            dominant_cascades: 4,
+            secondary_cascades: 1,
+            dominant_max_distance: 1.0e7,
+            secondary_max_distance: 2.0e6,
+            bloom_max_mip_dimension: 512,
+            bloom_intensity: 0.25,
+            msaa: Msaa::Sample4,
+        },
+    }
+}
+
+/// Cascade config for one star light under `resolved`: dominant lights
+/// use the dominant cascade count/max distance, others the secondary.
+/// Non-casting lights still get a valid config (required component);
+/// it is unused while `shadow_maps_enabled` is false.
+pub fn cascade_config_for(resolved: ResolvedLighting, dominant: bool) -> CascadeShadowConfig {
+    let (num_cascades, first_far, max_distance) = if dominant {
+        (resolved.dominant_cascades, 1.0e4, resolved.dominant_max_distance)
+    } else {
+        (resolved.secondary_cascades.max(1), 2.0e6, resolved.secondary_max_distance)
+    };
+    // A single cascade ignores first_cascade_far_bound; set it equal to
+    // the max for clarity, as in spec §3.2.
+    let first_far = if num_cascades == 1 { max_distance } else { first_far };
+    CascadeShadowConfigBuilder {
+        num_cascades,
+        minimum_distance: 1.0,
+        first_cascade_far_bound: first_far,
+        maximum_distance: max_distance,
+        overlap_proportion: 0.2,
+    }
+    .build()
+}
+
+/// Thresholded additive bloom for the resolved preset (spec §2.6):
+/// threshold 1.5 on every preset so only HDR star discs bloom.
+pub fn bloom_for(resolved: ResolvedLighting) -> Bloom {
+    Bloom {
+        intensity: resolved.bloom_intensity,
+        low_frequency_boost: 0.7,
+        low_frequency_boost_curvature: 0.95,
+        high_pass_frequency: 1.0,
+        prefilter: BloomPrefilter {
+            threshold: 1.5,
+            threshold_softness: 0.5,
+        },
+        composite_mode: BloomCompositeMode::Additive,
+        max_mip_dimension: resolved.bloom_max_mip_dimension,
+        scale: Vec2::ONE,
+    }
+}
+
+/// Fixed v0.1 exposure: EV100 15.0 (`Exposure::SUNLIGHT`).
+pub fn default_exposure() -> Exposure {
+    Exposure::SUNLIGHT
+}
+
+/// Tunables kept for game-level ambient override. Defaults are the
+/// spec §2.5 values; lighting itself is profile-driven (see above).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct StarLightSettings {
-    /// Illuminance (lux) for a star of radius [`Self::reference_radius`].
-    pub base_illuminance: f32,
-    /// Radius (m) a star is compared against for the radius-squared
-    /// scaling in [`illuminance_for_star`]. Pocket-system stars are
-    /// ~7e6 m, so that is a sensible default.
-    pub reference_radius: f64,
-    /// Physical camera parameters used for the default `Exposure`.
-    pub camera: PhysicalCameraParameters,
-    /// Global ambient brightness in cd/m^2. Deliberately very low.
+    pub exposure_ev100: f32,
+    /// Global ambient brightness in cd/m^2.
     pub ambient_brightness: f32,
+    pub ambient_color: Color,
 }
 
 impl Default for StarLightSettings {
     fn default() -> Self {
         Self {
-            base_illuminance: 100_000.0,
-            reference_radius: 7.0e6,
-            camera: PhysicalCameraParameters {
-                aperture_f_stops: 1.0,
-                shutter_speed_s: 1.0 / 125.0,
-                sensitivity_iso: 100.0,
-                sensor_height: 0.01866,
-            },
-            ambient_brightness: 1.0,
+            exposure_ev100: 15.0,
+            ambient_brightness: 250.0,
+            ambient_color: Color::srgb(0.55, 0.65, 0.85),
         }
-    }
-}
-
-/// Illuminance for a star of the given radius under `settings`.
-/// Scales with `(radius / reference_radius)^2`, clamped to
-/// `[0.25, 4.0] x base` so a dwarf star never vanishes and a giant
-/// never blows out every surface.
-pub fn illuminance_for_star(settings: &StarLightSettings, radius_m: f64) -> f32 {
-    let ratio = if settings.reference_radius > 0.0 {
-        radius_m / settings.reference_radius
-    } else {
-        1.0
-    };
-    let factor = ratio.powi(2).clamp(0.25, 4.0) as f32;
-    settings.base_illuminance * factor
-}
-
-/// Deterministic hot/cool colour for a star, from its stable id.
-pub fn star_light_color(id: BodyId) -> Color {
-    if id.0 % 2 == 0 {
-        Color::srgb(0.85, 0.9, 1.0) // blue-white
-    } else {
-        Color::srgb(1.0, 0.85, 0.6) // warm amber
     }
 }
 
@@ -113,38 +348,55 @@ pub struct StarLight {
     pub body_id: BodyId,
 }
 
-/// Sets the very low global ambient light from settings. Runs on Update
-/// but only writes when the value differs, keeping it idempotent.
+/// Sets the global ambient light from settings (spec §2.5). Runs on
+/// Update but only writes when the value differs, keeping it
+/// idempotent. The plugin inserts the spec ambient if absent.
 pub fn apply_ambient_light(
     settings: Res<StarLightSettings>,
     mut ambient: Option<ResMut<GlobalAmbientLight>>,
 ) {
     let Some(ambient) = ambient.as_deref_mut() else {
-        // Inserted lazily: first frame after plugin build.
         return;
     };
     if (ambient.brightness - settings.ambient_brightness).abs() > f32::EPSILON {
         ambient.brightness = settings.ambient_brightness;
     }
-    ambient.color = Color::srgb(0.6, 0.65, 0.75);
+    ambient.color = settings.ambient_color;
 }
 
-/// Reconciles `DirectionalLight` entities with star bodies and aims them.
-///
-/// Spawns one [`StarLight`] per `Kind::Star` body, despawns lights for
-/// stars that left the world, and re-aims each light from its star's
-/// local position toward the primary camera (or the frame origin when
-/// no camera exists). A star exactly at the camera keeps its previous
-/// orientation.
+/// Reconciles `DirectionalLight` entities with star bodies, and each
+/// frame recomputes illuminance, f64 direction, dominance, shadow
+/// enablement and cascade config from the current star positions.
 pub fn sync_star_lights(
     mut commands: Commands,
     state: Option<Res<PhysicsState>>,
+    profiles: Option<Res<StarLightProfiles>>,
     settings: Res<StarLightSettings>,
+    quality: Option<Res<LightingQuality>>,
+    caps: Option<Res<LightingPlatformCaps>>,
     origin: Res<FrameOrigin>,
     camera: Query<&Transform, (With<Camera3d>, Without<StarLight>)>,
-    mut lights: Query<(Entity, &StarLight, &mut Transform, &mut DirectionalLight)>,
+    mut shadow_map: Option<ResMut<DirectionalLightShadowMap>>,
+    mut lights: Query<(
+        Entity,
+        &StarLight,
+        &mut Transform,
+        &mut DirectionalLight,
+        &mut CascadeShadowConfig,
+    )>,
 ) {
     let Some(state) = state else { return };
+    let _ = settings;
+    let profiles = profiles.as_deref();
+    let resolved = resolve_preset(
+        quality.map_or(LightingQuality::Medium, |q| *q),
+        caps.map_or_else(LightingPlatformCaps::native, |c| *c),
+    );
+    if let Some(shadow_map) = shadow_map.as_deref_mut() {
+        if shadow_map.size != resolved.shadow_map_size {
+            shadow_map.size = resolved.shadow_map_size;
+        }
+    }
     let stars: Vec<_> = state
         .world
         .bodies
@@ -152,57 +404,124 @@ pub fn sync_star_lights(
         .filter(|b| b.kind == Kind::Star)
         .collect();
     let existing: std::collections::HashSet<BodyId> =
-        lights.iter().map(|(_, l, _, _)| l.body_id).collect();
+        lights.iter().map(|(_, l, _, _, _)| l.body_id).collect();
     for star in &stars {
         if existing.contains(&star.id) {
             continue;
         }
+        let profile = profiles.map_or_else(
+            || StarLightProfile::fallback(star.radius),
+            |p| p.profile_for(star.id, star.radius),
+        );
         commands.spawn((
             StarLight { body_id: star.id },
             DirectionalLight {
-                color: star_light_color(star.id),
-                illuminance: illuminance_for_star(&settings, star.radius),
+                color: profile.color,
+                illuminance: 0.0,
                 shadow_maps_enabled: false,
                 contact_shadows_enabled: false,
                 ..default()
             },
             Transform::default(),
+            cascade_config_for(resolved, true),
         ));
     }
-    let camera_pos = camera.iter().next().map(|t| t.translation).unwrap_or(Vec3::ZERO);
-    for (entity, light, mut transform, mut directional) in &mut lights {
+
+    // Sample point in barycentric f64: the ship/focus body when present,
+    // else the camera's local translation reconstructed through the
+    // frame origin. Never subtract f32 local transforms at system scale.
+    let sample_f64 = state
+        .world
+        .bodies
+        .iter()
+        .find(|b| b.kind == Kind::Ship)
+        .map(|ship| ship.position)
+        .or_else(|| {
+            camera
+                .iter()
+                .next()
+                .map(|t| origin.from_local(t.translation))
+        })
+        .unwrap_or(origin.origin);
+
+    // Illuminance per star, then dominance for shadow-caster selection.
+    let mut computed: Vec<(BodyId, f64, f32, StarLightProfile)> = Vec::with_capacity(stars.len());
+    for star in &stars {
+        let profile = profiles.map_or_else(
+            || StarLightProfile::fallback(star.radius),
+            |p| p.profile_for(star.id, star.radius),
+        );
+        let distance = (sample_f64 - star.position).length();
+        let e = illuminance_at(&profile, distance, star.radius);
+        computed.push((star.id, star.radius, e, profile));
+    }
+    let dominant = select_dominant_star(
+        &computed
+            .iter()
+            .map(|(id, radius, e, _)| (*id, *radius, *e))
+            .collect::<Vec<_>>(),
+    );
+
+    for (entity, light, mut transform, mut directional, mut cascade) in &mut lights {
         let Some(star) = state.body(light.body_id) else {
             commands.entity(entity).despawn();
             continue;
         };
-        directional.color = star_light_color(star.id);
-        directional.illuminance = illuminance_for_star(&settings, star.radius);
-        let from = origin.to_local(star.position);
-        let dir = camera_pos - from;
-        if dir.length_squared() > f32::EPSILON {
-            // looking_to aims the -Z forward axis along `dir`, which is
-            // the direction a DirectionalLight shines in.
-            transform.look_to(dir, Vec3::Y);
+        let Some((_, _, e, profile)) = computed.iter().find(|(id, _, _, _)| *id == light.body_id)
+        else {
+            continue;
+        };
+        directional.color = profile.color;
+        directional.illuminance = *e;
+        let is_dominant = dominant == Some(light.body_id);
+        // Low: no casters. Medium: dominant only. High: both stars
+        // (shadow_caster_count == 2 covers every star in the rig).
+        directional.shadow_maps_enabled = match resolved.shadow_caster_count {
+            0 => false,
+            1 => is_dominant,
+            _ => true,
+        };
+        *cascade = cascade_config_for(resolved, is_dominant);
+        if let Some(dir) = star_light_direction(sample_f64, star.position) {
+            // look_to aims the -Z forward axis along `dir` (star ->
+            // sample), which is the direction a DirectionalLight shines
+            // in. Use X as up when the direction is near-vertical so
+            // look_to stays well-conditioned.
+            let up = if dir.dot(Vec3::Y).abs() > 0.9999 { Vec3::X } else { Vec3::Y };
+            transform.look_to(dir, up);
         }
+        // Zero/non-finite direction: keep the previous orientation.
     }
-    // Stale lights (star removed) are despawned by the state.body()
-    // check above; newly spawned lights are aimed next frame.
 }
 
 /// Applies the engine default post look to cameras that lack it:
-/// `Bloom::NATURAL`, ACES tonemapping, and physical-camera `Exposure`.
-/// Existing components are never overwritten.
+/// explicit `Hdr`, thresholded additive `Bloom`, ACES tonemapping,
+/// fixed EV100 15 `Exposure`, and preset `Msaa`. Existing components
+/// are never overwritten.
 pub fn ensure_camera_post_settings(
     mut commands: Commands,
     settings: Res<StarLightSettings>,
+    quality: Option<Res<LightingQuality>>,
+    caps: Option<Res<LightingPlatformCaps>>,
     cameras: Query<
-        (Entity, Option<&Bloom>, Option<&Tonemapping>, Option<&Exposure>),
+        (
+            Entity,
+            Option<&Bloom>,
+            Option<&Tonemapping>,
+            Option<&Exposure>,
+            Option<&Hdr>,
+            Option<&Msaa>,
+        ),
         With<Camera3d>,
     >,
 ) {
-    for (entity, bloom, tonemapping, exposure) in &cameras {
+    let resolved = resolve_preset(
+        quality.map_or(LightingQuality::Medium, |q| *q),
+        caps.map_or_else(LightingPlatformCaps::native, |c| *c),
+    );
+    for (entity, bloom, tonemapping, exposure, hdr, msaa) in &cameras {
         if bloom.is_none() {
-            commands.entity(entity).insert(Bloom::NATURAL);
+            commands.entity(entity).insert(bloom_for(resolved));
         }
         if tonemapping.is_none() {
             commands.entity(entity).insert(Tonemapping::AcesFitted);
@@ -210,61 +529,212 @@ pub fn ensure_camera_post_settings(
         if exposure.is_none() {
             commands
                 .entity(entity)
-                .insert(Exposure::from_physical_camera(settings.camera));
+                .insert(Exposure { ev100: settings.exposure_ev100 });
+        }
+        if hdr.is_none() {
+            commands.entity(entity).insert(Hdr);
+        }
+        if msaa.is_none() {
+            commands.entity(entity).insert(resolved.msaa);
         }
     }
 }
 
-/// Plugin: star-driven directional lights, low ambient, and default
-/// camera post settings.
+/// Plugin: star-driven directional lights, cool-blue ambient, and
+/// default camera post settings.
 ///
-/// Requires [`PhysicsState`] to be present for lights to spawn (systems
-/// no-op without it) and a [`FrameOrigin`] resource (inserted here if
-/// absent). The ambient resource is initialised by this plugin; if the
-/// game inserts its own `GlobalAmbientLight` before first update, the
-/// plugin's default is replaced rather than duplicated.
+/// Requires [`PhysicsState`] to be present for lights to spawn
+/// (systems no-op without it) and a [`FrameOrigin`] resource
+/// (inserted here if absent). The ambient resource is inserted with
+/// spec values only if the game has not already provided one.
 pub struct LightingPlugin;
 
 impl Plugin for LightingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<StarLightSettings>()
-            .init_resource::<FrameOrigin>()
-            .init_resource::<GlobalAmbientLight>()
-            .add_systems(
-                Update,
-                (apply_ambient_light, sync_star_lights, ensure_camera_post_settings),
-            );
+            .init_resource::<StarLightProfiles>()
+            .init_resource::<LightingQuality>()
+            .init_resource::<LightingPlatformCaps>()
+            .init_resource::<DirectionalLightShadowMap>()
+            .init_resource::<FrameOrigin>();
+        if !app.world().contains_resource::<GlobalAmbientLight>() {
+            app.insert_resource(GlobalAmbientLight {
+                color: Color::srgb(0.55, 0.65, 0.85),
+                brightness: 250.0,
+                ..default()
+            });
+        }
+        app.add_systems(
+            Update,
+            (apply_ambient_light, sync_star_lights, ensure_camera_post_settings),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics::Vec3d as DVec3;
     use crate::physics::{Body, Kind, PhysicsWorld};
 
     #[test]
-    fn illuminance_scales_with_radius_squared_and_clamps() {
-        let settings = StarLightSettings::default();
-        let at_ref = illuminance_for_star(&settings, settings.reference_radius);
-        assert!((at_ref - settings.base_illuminance).abs() < 1e-3);
-        let double = illuminance_for_star(&settings, settings.reference_radius * 2.0);
-        assert!((double - settings.base_illuminance * 4.0).abs() < 1e-3);
-        // Clamped both ends.
-        assert_eq!(
-            illuminance_for_star(&settings, settings.reference_radius * 10.0),
-            settings.base_illuminance * 4.0
+    fn illuminance_inverse_square_and_clamps() {
+        let astraea = StarLightProfile::astraea();
+        let vesper = StarLightProfile::vesper();
+        // Reference values at 3e8 m (spec §2.2).
+        assert!(
+            (illuminance_at(&astraea, 3.0e8, 6.0e6) - 83_333.0).abs() < 1.0,
+            "Astraea at 3e8: {}",
+            illuminance_at(&astraea, 3.0e8, 6.0e6)
         );
-        assert_eq!(
-            illuminance_for_star(&settings, 1.0),
-            settings.base_illuminance * 0.25
+        assert!(
+            (illuminance_at(&vesper, 3.0e8, 3.2e6) - 16_667.0).abs() < 1.0,
+            "Vesper at 3e8: {}",
+            illuminance_at(&vesper, 3.0e8, 3.2e6)
         );
+        assert!(
+            ((illuminance_at(&astraea, 3.0e8, 6.0e6) / illuminance_at(&vesper, 3.0e8, 3.2e6)) - 5.0)
+                .abs()
+                < 0.01
+        );
+        // Doubling distance quarters the lux.
+        let near = illuminance_at(&astraea, 3.0e8, 6.0e6);
+        let far = illuminance_at(&astraea, 6.0e8, 6.0e6);
+        assert!((near / far - 4.0).abs() < 0.01, "near={near} far={far}");
+        // Clamps: huge distance -> E_MIN, inside the star / zero / NaN -> E_MAX, never NaN.
+        assert_eq!(illuminance_at(&astraea, 1.0e12, 6.0e6), E_MIN_LUX as f32);
+        assert_eq!(illuminance_at(&astraea, 0.0, 6.0e6), E_MAX_LUX as f32);
+        assert_eq!(
+            illuminance_at(&astraea, f64::NAN, 6.0e6),
+            E_MAX_LUX as f32
+        );
+        assert!(illuminance_at(&astraea, f64::INFINITY, 6.0e6).is_finite());
     }
 
     #[test]
-    fn star_colors_are_deterministic() {
-        assert_eq!(star_light_color(BodyId(2)), star_light_color(BodyId(2)));
-        assert_ne!(star_light_color(BodyId(2)), star_light_color(BodyId(3)));
+    fn profiles_are_data_driven() {
+        let mut profiles = StarLightProfiles::default();
+        profiles.insert(BodyId(1), StarLightProfile::astraea());
+        profiles.insert(BodyId(2), StarLightProfile::vesper());
+        let a = profiles.profile_for(BodyId(1), 6.0e6);
+        let v = profiles.profile_for(BodyId(2), 3.2e6);
+        assert_eq!(a.luminous_intensity_cd, 7.5e21);
+        assert_eq!(v.luminous_intensity_cd, 1.5e21);
+        assert_eq!(a.color, Color::srgb(0.82, 0.90, 1.00));
+        assert_eq!(v.color, Color::srgb(1.00, 0.72, 0.45));
+        // Insertion order does not matter.
+        let mut reversed = StarLightProfiles::default();
+        reversed.insert(BodyId(2), StarLightProfile::vesper());
+        reversed.insert(BodyId(1), StarLightProfile::astraea());
+        assert_eq!(reversed.profile_for(BodyId(1), 6.0e6), a);
+        assert_eq!(reversed.profile_for(BodyId(2), 3.2e6), v);
+        // Unprofiled star: radius-squared fallback, no id-parity coupling.
+        let small = profiles.profile_for(BodyId(3), 3.0e6);
+        let large = profiles.profile_for(BodyId(4), 6.0e6);
+        assert!((small.luminous_intensity_cd - 7.5e21 * 0.25).abs() < 1.0);
+        assert!((large.luminous_intensity_cd - 7.5e21).abs() < 1.0);
+    }
+
+    #[test]
+    fn dominant_star_selects_shadow_caster() {
+        // Symmetric distances: Astraea (5x intensity) dominates.
+        let candidates = [(BodyId(1), 6.0e6, 83_333.0), (BodyId(2), 3.2e6, 16_667.0)];
+        assert_eq!(select_dominant_star(&candidates), Some(BodyId(1)));
+        // Near Vesper, far from Astraea: Vesper dominates.
+        let near_vesper = [(BodyId(1), 6.0e6, 83.3), (BodyId(2), 3.2e6, 15_000.0)];
+        assert_eq!(select_dominant_star(&near_vesper), Some(BodyId(2)));
+        // Tie on illuminance: larger radius, then lower id.
+        let tie = [(BodyId(2), 3.2e6, 100.0), (BodyId(1), 6.0e6, 100.0)];
+        assert_eq!(select_dominant_star(&tie), Some(BodyId(1)));
+        let tie_id = [(BodyId(2), 6.0e6, 100.0), (BodyId(1), 6.0e6, 100.0)];
+        assert_eq!(select_dominant_star(&tie_id), Some(BodyId(1)));
+        assert_eq!(select_dominant_star(&[]), None);
+    }
+
+    #[test]
+    fn light_direction_f64_precision() {
+        // Stars at ~1e9 m, sample 100 m from origin: f64 reference
+        // direction, normalised before the f32 cast.
+        let sample = DVec3::new(100.0, 0.0, 0.0);
+        let star = DVec3::new(1.0e9, 0.0, 0.0);
+        let dir = star_light_direction(sample, star).expect("direction");
+        assert!(dir.dot(Vec3::NEG_X) > 0.999_999, "dir {dir:?}");
+        let d = sample - star;
+        let expected = Vec3::new(d.x as f32 / d.length() as f32, 0.0, 0.0);
+        assert!((dir - expected).length() < 1e-6, "dir {dir:?} expected {expected:?}");
+        // Zero / non-finite: None (caller keeps previous orientation).
+        assert_eq!(star_light_direction(star, star), None);
+        assert_eq!(star_light_direction(DVec3::new(f64::NAN, 0.0, 0.0), star), None);
+    }
+
+    #[test]
+    fn exposure_calibration_catches_overexposure() {
+        assert_eq!(default_exposure().ev100, 15.0);
+        assert_eq!(default_exposure().ev100, Exposure::SUNLIGHT.ev100);
+        // 0.6-albedo lambertian surface at 100,000 lux, exposed at EV15.
+        let radiance = (0.6 / std::f32::consts::PI * 100_000.0) * Exposure::SUNLIGHT.exposure();
+        assert!(
+            (0.25..=0.7).contains(&radiance),
+            "exposed radiance {radiance} must be mid-tone, not clipped"
+        );
+        // The old EV≈6.97 physical-camera default would give ~124.
+        let old_ev = Exposure {
+            ev100: 125.0f32.log2(),
+        };
+        let old_radiance =
+            (0.6 / std::f32::consts::PI * 100_000.0) * old_ev.exposure();
+        assert!(old_radiance > 100.0, "old exposure must fail the calibration");
+    }
+
+    #[test]
+    fn preset_table_and_webgl2_cap() {
+        let native = LightingPlatformCaps { webgl2: false };
+        let webgl = LightingPlatformCaps { webgl2: true };
+        let low = resolve_preset(LightingQuality::Low, native);
+        assert_eq!(low.shadow_caster_count, 0);
+        assert_eq!(low.bloom_max_mip_dimension, 256);
+        let medium = resolve_preset(LightingQuality::Medium, native);
+        assert_eq!(medium.shadow_caster_count, 1);
+        assert_eq!(medium.shadow_map_size, 1024);
+        assert_eq!(medium.dominant_cascades, 2);
+        assert_eq!(medium.dominant_max_distance, 2.0e6);
+        let high = resolve_preset(LightingQuality::High, native);
+        assert_eq!(high.shadow_caster_count, 2);
+        assert_eq!(high.shadow_map_size, 2048);
+        assert_eq!(high.dominant_cascades, 4);
+        assert_eq!(high.secondary_cascades, 1);
+        assert_eq!(high.msaa, Msaa::Sample4);
+        // WebGL2: High maps to Medium, one cascade.
+        let capped = resolve_preset(LightingQuality::High, webgl);
+        assert_eq!(capped.quality, LightingQuality::Medium);
+        assert_eq!(capped.shadow_caster_count, 1);
+        assert_eq!(capped.shadow_map_size, 1024);
+        assert_eq!(capped.dominant_cascades, 1);
+        let medium_webgl = resolve_preset(LightingQuality::Medium, webgl);
+        assert_eq!(medium_webgl.dominant_cascades, 1);
+        // Cascade bounds match the spec §3.2 shapes.
+        assert_eq!(
+            cascade_config_for(medium, true).bounds,
+            vec![1.0e4, 2.0e6]
+        );
+        assert_eq!(cascade_config_for(high, true).bounds.len(), 4);
+        assert_eq!(cascade_config_for(high, false).bounds, vec![2.0e6]);
+        // Bloom threshold is 1.5 on every preset.
+        for quality in [LightingQuality::Low, LightingQuality::Medium, LightingQuality::High] {
+            assert_eq!(
+                bloom_for(resolve_preset(quality, native)).prefilter.threshold,
+                1.5
+            );
+        }
+    }
+
+    #[test]
+    fn ambient_is_ev15_visible() {
+        let settings = StarLightSettings::default();
+        assert_eq!(settings.ambient_brightness, 250.0);
+        assert_eq!(settings.ambient_color, Color::srgb(0.55, 0.65, 0.85));
+        // 0.6 albedo at EV15: visible night-side fill, far below clipping.
+        let ambient = 0.6 * settings.ambient_brightness * Exposure::SUNLIGHT.exposure();
+        assert!((0.002..=0.008).contains(&ambient), "ambient {ambient}");
     }
 
     fn star_body(id: u64, pos: DVec3) -> Body {
@@ -300,7 +770,6 @@ mod tests {
             lights.push((star.body_id, transform.forward()));
         }
         assert_eq!(lights.len(), 2, "one directional light per star");
-        // Star at +1e8 shining toward camera at origin: forward == -X.
         let by_id = |id: u64| {
             lights
                 .iter()
@@ -312,6 +781,43 @@ mod tests {
         let f2: Vec3 = by_id(2).into();
         assert!(f1.dot(Vec3::NEG_X) > 0.999, "star 1 forward {f1:?}");
         assert!(f2.dot(Vec3::X) > 0.999, "star 2 forward {f2:?}");
+    }
+
+    #[test]
+    fn headless_medium_has_one_shadow_caster() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(LightingPlugin);
+        let mut world = PhysicsWorld::new();
+        world.add(star_body(1, DVec3::new(1.0e8, 0.0, 0.0)));
+        world.add(star_body(2, DVec3::new(-1.0e8, 0.0, 0.0)));
+        // Astraea-like profile for id 1, Vesper-like for id 2.
+        let mut profiles = StarLightProfiles::default();
+        profiles.insert(BodyId(1), StarLightProfile::astraea());
+        profiles.insert(BodyId(2), StarLightProfile::vesper());
+        app.insert_resource(profiles);
+        app.insert_resource(PhysicsState::new(world));
+        app.world_mut().spawn((
+            Camera3d::default(),
+            Transform::from_xyz(0.0, 0.0, 0.0),
+        ));
+        app.update();
+        app.update();
+        let mut casters = 0;
+        for light in app
+            .world_mut()
+            .query::<&DirectionalLight>()
+            .iter(app.world())
+        {
+            if light.shadow_maps_enabled {
+                casters += 1;
+            }
+        }
+        assert_eq!(casters, 1, "Medium: exactly the dominant star casts");
+        assert_eq!(
+            app.world().resource::<DirectionalLightShadowMap>().size,
+            1024
+        );
     }
 
     #[test]
@@ -328,8 +834,15 @@ mod tests {
         assert!(world.get::<Bloom>(camera).is_some());
         assert!(world.get::<Tonemapping>(camera).is_some());
         assert!(world.get::<Exposure>(camera).is_some());
-        assert!(world.get::<Tonemapping>(camera).unwrap() == &Tonemapping::AcesFitted);
+        assert!(world.get::<Hdr>(camera).is_some());
+        assert_eq!(world.get::<Tonemapping>(camera).unwrap(), &Tonemapping::AcesFitted);
+        assert_eq!(world.get::<Exposure>(camera).unwrap().ev100, 15.0);
+        assert_eq!(
+            world.get::<Bloom>(camera).unwrap().prefilter.threshold,
+            1.5
+        );
         let ambient = world.resource::<GlobalAmbientLight>();
+        assert_eq!(ambient.brightness, 250.0);
         assert_eq!(ambient.brightness, StarLightSettings::default().ambient_brightness);
     }
 }

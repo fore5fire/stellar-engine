@@ -7,12 +7,13 @@
 //! (`cull_mode: Front`, so only interior faces are drawn) with an
 //! `unlit`, fog-disabled [`StandardMaterial`]. The texture is generated
 //! procedurally at startup — black sky with a few thousand deterministic
-//! stars drawn as small discs (3x3 or 5x5 px with radial falloff), with
-//! magnitude variation in brightness *and* disc size plus a blue/white/
-//! warm tint — so no asset files are needed and the field is reproducible
-//! from a seed (see [`generate_starfield_texture`]). Single-pixel stars
-//! on a low-resolution texture stretched across a small sphere read as
-//! radial streaks; discs on a large sphere do not.
+//! stars drawn as a 1-px core (the brightest get a 2x2 px soft-falloff
+//! block), with magnitude variation in brightness *and* footprint plus a
+//! blue/white/warm tint — so no asset files are needed and the field is
+//! reproducible from a seed (see [`generate_starfield_texture`]). On a
+//! large sphere a single texel is a few screen pixels, so 3x3/5x5 px
+//! discs read as fuzzy blobs; 1-px cores with a 2x2 maximum footprint
+//! render as small crisp dots whose glow is left to bloom.
 //!
 //! The sphere is **not** parented to the world. [`follow_camera`] copies
 //! the primary camera's translation onto the starfield entity every frame
@@ -37,10 +38,14 @@
 //!   fog is camera-based (`DistanceFog` on the camera), so a material
 //!   that opted out is the only way to keep the sky crisp.
 //! * Stars are a 2D texture on a sphere, not 3D points: no per-star
-//!   twinkle, and poles are pinched by the equirectangular mapping.
-//!   Magnitude-dependent size is baked into the texture (3x3 vs 5x5 px
-//!   discs); a shader/instanced-point field is a possible upgrade if
-//!   needed.
+//!   twinkle. The sphere is rotated 90 degrees about X at spawn so the
+//!   equirectangular UV poles (which Bevy's UV sphere puts on ±Z) lie
+//!   on ±Y instead of ±Z: the camera never stares at a pole, so discs
+//!   do not pinch into radial needles. Poles are still pinched by the
+//!   mapping itself, but they sit at the zenith/nadir, out of the
+//!   ecliptic view. Magnitude-dependent size is baked into the texture
+//!   (1-px core, 2x2 px maximum); a shader/instanced-point field is a
+//!   possible upgrade if needed.
 
 use bevy::prelude::*;
 use bevy::asset::RenderAssetUsages;
@@ -109,11 +114,13 @@ impl SplitMix64 {
 ///
 /// Pure and deterministic in `(width, height, star_count, seed)`: the
 /// same inputs always produce the same bytes, which the tests rely on.
-/// The background is black; each star is a small disc (3x3 px for faint
-/// stars, 5x5 px for bright ones) with brightness falling off from the
-/// core (a few bright, most faint) and a tint drawn from blue-white /
-/// white / warm. The disc radius is the magnitude variation in size
-/// that a single-pixel star cannot express.
+/// The background is black; each star is a 1-px core (a few bright,
+/// most faint) and the brightest stars additionally fill a 2x2 px block
+/// with soft falloff from the core, with a tint drawn from blue-white /
+/// white / warm. Footprint (1 px vs 2x2 px) plus peak intensity is the
+/// magnitude variation in size that a uniform single pixel cannot
+/// express, without the oversized 3x3/5x5 px blobs that filled the
+/// frame at 2048x1024.
 pub fn generate_starfield_data(
     width: u32,
     height: u32,
@@ -136,33 +143,25 @@ pub fn generate_starfield_data(
             v if v < 0.7 => (1.0, 1.0, 1.0),    // white
             _ => (1.0, 0.9, 0.7),               // warm
         };
-        // Draw a disc: radius 1 (3x3 bounding box) for most stars, radius
-        // 2 (5x5) for the brightest, with falloff by Euclidean distance
-        // from the core. Brightness (from the magnitude distribution)
-        // therefore drives both peak intensity and apparent size.
-        let disc_radius: i32 = if brightness > 0.8 { 2 } else { 1 };
-        for dy in -disc_radius..=disc_radius {
-            for dx in -disc_radius..=disc_radius {
-                let d2 = dx * dx + dy * dy;
-                if d2 > disc_radius * disc_radius {
-                    continue; // corners of the bounding box: keep it a disc
-                }
-                let px = ((x as i32 + dx).rem_euclid(width as i32)) as usize;
-                let py = ((y as i32 + dy).rem_euclid(height as i32)) as usize;
-                let falloff = match d2 {
-                    0 => 1.0,
-                    1 => 0.55,
-                    2 => 0.35,
-                    4 => 0.25,
-                    5 => 0.15,
-                    _ => 0.1,
-                };
-                let i = (py * width as usize + px) * 4;
-                data[i] = blend(data[i], (r * intensity * falloff).round() as u8);
-                data[i + 1] = blend(data[i + 1], (g * intensity * falloff).round() as u8);
-                data[i + 2] = blend(data[i + 2], (b * intensity * falloff).round() as u8);
-                data[i + 3] = 255;
-            }
+        // 1-px core for every star; the brightest additionally fill the
+        // neighbouring 2x2 px block with soft falloff (core brightest,
+        // diagonal faintest). Brightness (from the magnitude
+        // distribution) therefore drives both peak intensity and
+        // apparent size, with a 2x2 px footprint at most.
+        let bright = brightness > 0.75;
+        let offsets: &[(i32, i32, f32)] = if bright {
+            &[(0, 0, 1.0), (1, 0, 0.45), (0, 1, 0.45), (1, 1, 0.25)]
+        } else {
+            &[(0, 0, 1.0)]
+        };
+        for &(dx, dy, falloff) in offsets {
+            let px = ((x as i32 + dx).rem_euclid(width as i32)) as usize;
+            let py = ((y as i32 + dy).rem_euclid(height as i32)) as usize;
+            let i = (py * width as usize + px) * 4;
+            data[i] = blend(data[i], (r * intensity * falloff).round() as u8);
+            data[i + 1] = blend(data[i + 1], (g * intensity * falloff).round() as u8);
+            data[i + 2] = blend(data[i + 2], (b * intensity * falloff).round() as u8);
+            data[i + 3] = 255;
         }
     }
     // Alpha is unused (opaque material) but keep it defined.
@@ -226,16 +225,26 @@ fn spawn_starfield(
         Starfield,
         Mesh3d(mesh),
         MeshMaterial3d(materials.add(material)),
-        Transform::from_scale(Vec3::splat(STARFIELD_RADIUS)),
+        // Rotate 90 degrees about X so the UV sphere's poles (on ±Z in
+        // Bevy's `Sphere::mesh().uv`) lie on ±Y instead. The ecliptic
+        // view along ±Z then never looks down a pole, where the
+        // equirectangular mapping would pinch discs into radial needles.
+        Transform {
+            rotation: Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            scale: Vec3::splat(STARFIELD_RADIUS),
+            ..default()
+        },
+        bevy::light::NotShadowCaster,
+        bevy::light::NotShadowReceiver,
     ));
 }
 
 /// Copies the primary camera's translation onto the starfield.
 ///
-/// Rotation is deliberately *not* copied: the texture stays fixed in
-/// local space, so stars do not move with the camera's view direction
-/// and appear infinitely distant. If no camera exists, the field stays
-/// put.
+/// Rotation is deliberately *not* copied (it stays at the ±Y-pole
+/// X-rotation set at spawn): the texture stays fixed in local space,
+/// so stars do not move with the camera's view direction and appear
+/// infinitely distant. If no camera exists, the field stays put.
 pub fn follow_camera(
     camera: Query<&Transform, (With<Camera3d>, Without<Starfield>)>,
     mut field: Query<&mut Transform, With<Starfield>>,
@@ -303,16 +312,17 @@ mod tests {
     }
 
     #[test]
-    fn stars_are_discs_not_single_pixels() {
-        // Every star draws at least a 3x3 bounding-box disc (5 px), so
-        // the lit-pixel count must comfortably exceed the star count.
-        // A single-pixel-per-star field would give lit <= star_count.
-        let data = generate_starfield_data(256, 128, 200, 7);
+    fn stars_are_small_cores_at_most_2x2() {
+        // Every star draws a 1-px core and the brightest a 2x2 px block,
+        // so lit pixels are at least the star count (minus overlaps on
+        // a small texture) and at most 4 per star.
+        let data = generate_starfield_data(1024, 512, 200, 7);
         let lit = data
             .chunks_exact(4)
             .filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
             .count();
-        assert!(lit > 200 * 3, "stars must be discs: lit={lit}");
+        assert!(lit >= 150, "every star must draw a core: lit={lit}");
+        assert!(lit <= 200 * 4, "footprint must be at most 2x2 px: lit={lit}");
     }
 
     #[test]
@@ -342,9 +352,13 @@ mod tests {
         app.update();
         let pos = app.world().get::<Transform>(field).unwrap().translation;
         assert_eq!(pos, Vec3::new(10.0, -5.0, 3.0));
-        // Rotation/scale untouched.
+        // Rotation (90 degrees about X: UV poles on ±Y) and scale
+        // untouched by follow_camera.
         let transform = app.world().get::<Transform>(field).unwrap();
-        assert_eq!(transform.rotation, Quat::IDENTITY);
+        assert_eq!(
+            transform.rotation,
+            Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+        );
         assert_eq!(transform.scale, Vec3::splat(STARFIELD_RADIUS));
         app.world_mut().despawn(camera);
     }

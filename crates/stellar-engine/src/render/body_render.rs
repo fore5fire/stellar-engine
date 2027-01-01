@@ -21,13 +21,16 @@
 //!
 //! Scale: meshes are unit-radius; a body's `Transform.scale` is its
 //! collision radius in metres, except the ship, whose visual is scaled
-//! by `radius * 0.6` (see [`visual_scale`]) so the chase camera frames
-//! it instead of filling the screen with one flat face. Stars get HDR emissive materials
-//! (`emissive` values well above 1.0) so they exceed the bloom threshold
-//! and desaturate to white under ACES tonemapping (see
-//! [`super::lighting`]). Planets/moons/dwarfs are shaded `StandardMaterial`s
+//! by `radius * 0.25` (see [`visual_scale`]) so the chase camera frames
+//! it small instead of filling the screen with one flat face. Stars get
+//! lit HDR emissive materials (`unlit: false`, `emissive` ~1e5, see
+//! [`super::lighting`]'s [`StarLightProfile`]s) so they exceed the
+//! bloom threshold and desaturate toward white under ACES tonemapping
+//! (an `unlit` star would render black: the unlit branch ignores
+//! `emissive`). Planets/moons/dwarfs are shaded `StandardMaterial`s
 //! with distinct tints; asteroids and comets are dark, rough rock; the
-//! ship is a bright emissive marker so it stays findable in the dark.
+//! ship is a dimly emissive orange octahedron marker so it stays
+//! findable without flooding the frame with bloom.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
@@ -35,6 +38,9 @@ use bevy::prelude::*;
 
 use crate::physics::{Body, BodyId, Kind, PhysicsWorld};
 use crate::render::frame_origin::FrameOrigin;
+use crate::render::lighting::{
+    LightingPlatformCaps, LightingQuality, StarLightProfile, StarLightProfiles, resolve_preset,
+};
 
 /// Resource wrapping the Bevy-free physics kernel for render systems.
 ///
@@ -63,7 +69,7 @@ pub struct BodyVisual {
     pub id: BodyId,
     pub kind: Kind,
     /// Collision radius in metres; the visual is a unit mesh scaled by
-    /// [`visual_scale`] (full radius, except ships at `radius * 0.6`).
+    /// [`visual_scale`] (full radius, except ships at `radius * 0.25`).
     pub radius_m: f32,
 }
 
@@ -73,12 +79,15 @@ pub struct BodyVisual {
 pub struct BodyVisualAssets {
     /// Unit-radius icosphere shared by every round body.
     pub sphere_mesh: Handle<Mesh>,
-    /// Unit octahedron used as the ship marker (scaled by `radius * 0.6`).
+    /// Unit octahedron used as the ship marker (scaled by `radius * 0.25`).
     pub ship_mesh: Handle<Mesh>,
     /// Per-kind material palettes in a fixed kind order, indexed by
     /// [`palette_index`]. A `Vec` (not `HashMap`) because `Kind` has no
     /// `Hash` impl; eight entries make the lookup trivial.
     pub materials: Vec<(Kind, Vec<Handle<StandardMaterial>>)>,
+    /// Profile-driven star materials, cached by body id when a
+    /// [`StarLightProfiles`] resource is present (spec §2.2/§2.7).
+    pub star_materials: std::collections::HashMap<BodyId, Handle<StandardMaterial>>,
 }
 
 impl BodyVisualAssets {
@@ -121,19 +130,18 @@ pub fn material_for_kind(kind: Kind, index: usize) -> StandardMaterial {
     let index = index % palette_len(kind);
     match kind {
         Kind::Star => {
-            // Hot blue-white vs warm amber. Emissive >> 1 nits drives bloom.
-            let (r, g, b) = if index == 0 {
-                (8.0, 9.0, 14.0)
+            // Index 0 = Astraea (hot blue-white), 1 = Vesper (cool
+            // amber), per docs/lighting-spec.md §2.2. Emissive is HDR
+            // (~1e5) so it exceeds the bloom threshold after EV15
+            // exposure. `unlit: false` is mandatory: the unlit branch
+            // outputs base_color only and ignores emissive, so an
+            // unlit black star renders black.
+            let profile = if index == 0 {
+                StarLightProfile::astraea()
             } else {
-                (14.0, 7.0, 2.0)
+                StarLightProfile::vesper()
             };
-            StandardMaterial {
-                base_color: Color::BLACK,
-                emissive: LinearRgba::rgb(r, g, b),
-                unlit: true,
-                fog_enabled: false,
-                ..default()
-            }
+            star_material(&profile)
         }
         Kind::Planet => tinted(planet_tints()[index], 0.85),
         Kind::Moon => tinted(moon_tints()[index], 1.0),
@@ -149,16 +157,32 @@ pub fn material_for_kind(kind: Kind, index: usize) -> StandardMaterial {
             }
         }
         Kind::Ship => StandardMaterial {
-            // Bright orange/amber HDR emissive: unmistakably a ship and
-            // distinct from every planet/moon/dwarf tint (incl. the
-            // warm-brown planet tint) and from the beige this used to be.
+            // Orange/amber identity with a deliberately dim emissive:
+            // unmistakably a ship and distinct from every planet/moon/
+            // dwarf tint (incl. the warm-brown planet tint), but its
+            // bloom halo stays local instead of flooding the frame.
             base_color: Color::srgb(1.0, 0.45, 0.05),
-            emissive: LinearRgba::rgb(4.0, 1.2, 0.15),
+            emissive: LinearRgba::rgb(1.5, 0.5, 0.1),
             perceptual_roughness: 0.4,
             metallic: 0.3,
             ..default()
         },
         Kind::Other => tinted(other_tints()[index], 0.9),
+    }
+}
+
+/// Lit HDR star material for one [`StarLightProfile`] (spec §2.7).
+/// `unlit: false` so the PBR lighting path adds `emissive * exposure`;
+/// `base_color` black means the disc is pure emissive.
+pub fn star_material(profile: &StarLightProfile) -> StandardMaterial {
+    StandardMaterial {
+        base_color: Color::BLACK,
+        emissive: profile.emissive,
+        unlit: false,
+        metallic: 0.0,
+        perceptual_roughness: 1.0,
+        fog_enabled: false,
+        ..default()
     }
 }
 
@@ -239,15 +263,15 @@ fn other_tints() -> [Color; 4] {
 /// Visual scale (in metres) for a body of `kind` with collision `radius`.
 ///
 /// Round bodies render at their full collision radius. The ship renders
-/// at `radius * 0.6`: a full-radius (40 m across) flat marker under a
-/// 40 m-behind chase camera filled the frame, while 0.6x keeps the
-/// collision radius honest for physics without dominating the view.
+/// at `radius * 0.25`: a full-radius (40 m across) flat marker under
+/// the chase camera filled the frame, while 0.25x keeps the collision
+/// radius honest for physics without dominating the view.
 /// Both the initial spawn transform and [`sync_body_transforms`] use
 /// this so they can never drift apart.
 pub fn visual_scale(kind: Kind, radius: f64) -> f32 {
     let radius = radius.max(1.0) as f32;
     if kind == Kind::Ship {
-        radius * 0.6
+        radius * 0.25
     } else {
         radius
     }
@@ -329,6 +353,7 @@ fn build_assets(
         sphere_mesh,
         ship_mesh,
         materials: map,
+        star_materials: std::collections::HashMap::new(),
     }
 }
 
@@ -341,47 +366,82 @@ pub fn reconcile_body_visuals(
     state: Option<Res<PhysicsState>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    assets: Option<Res<BodyVisualAssets>>,
+    mut assets: Option<ResMut<BodyVisualAssets>>,
+    profiles: Option<Res<StarLightProfiles>>,
+    quality: Option<Res<LightingQuality>>,
+    caps: Option<Res<LightingPlatformCaps>>,
     visuals: Query<(Entity, &BodyVisual)>,
 ) {
     let Some(state) = state else { return };
-    let assets = match assets {
-        Some(a) => a,
-        None => {
-            commands.insert_resource(build_assets(&mut meshes, &mut materials));
-            return; // spawns happen next frame once the resource exists
-        }
+    let Some(assets) = assets.as_deref_mut() else {
+        commands.insert_resource(build_assets(&mut meshes, &mut materials));
+        return; // spawns happen next frame once the resource exists
     };
+    let resolved = resolve_preset(
+        quality.map_or(LightingQuality::Medium, |q| *q),
+        caps.map_or_else(LightingPlatformCaps::native, |c| *c),
+    );
     let existing: std::collections::HashSet<BodyId> =
         visuals.iter().map(|(_, v)| v.id).collect();
     for body in &state.world.bodies {
         if existing.contains(&body.id) {
             continue;
         }
-        let Some(palette) = assets.palette(body.kind) else {
-            continue;
+        // Stars use their authored light profile when one is available
+        // (data-driven, not palette-hash); otherwise the hot/cool
+        // palette entry for the hash slot.
+        let material = if body.kind == Kind::Star {
+            if let Some(profiles) = profiles.as_deref() {
+                if let Some(cached) = assets.star_materials.get(&body.id) {
+                    Some(cached.clone())
+                } else {
+                    let handle = materials.add(star_material(&profiles.profile_for(
+                        body.id,
+                        body.radius,
+                    )));
+                    assets.star_materials.insert(body.id, handle.clone());
+                    Some(handle)
+                }
+            } else {
+                assets
+                    .palette(Kind::Star)
+                    .and_then(|p| p.get(palette_index(Kind::Star, body.id)))
+                    .cloned()
+            }
+        } else {
+            assets
+                .palette(body.kind)
+                .and_then(|p| p.get(palette_index(body.kind, body.id)))
+                .cloned()
         };
-        let Some(material) = palette.get(palette_index(body.kind, body.id)) else {
-            continue;
-        };
+        let Some(material) = material else { continue };
         let mesh = if body.kind == Kind::Ship {
             assets.ship_mesh.clone()
         } else {
             assets.sphere_mesh.clone()
         };
         let radius = body.radius.max(1.0) as f32;
-        commands.spawn((
+        let mut entity = commands.spawn((
             BodyVisual {
                 id: body.id,
                 kind: body.kind,
                 radius_m: radius,
             },
             Mesh3d(mesh),
-            MeshMaterial3d(material.clone()),
+            MeshMaterial3d(material),
             // Initial transform is overwritten by sync_body_transforms in
             // the same frame (ordered after this system).
             Transform::from_scale(Vec3::splat(visual_scale(body.kind, body.radius))),
         ));
+        // Shadow-caster tags (spec §3.3): stars never cast or receive;
+        // asteroids/comets cast only on High, not on Low/Medium.
+        if body.kind == Kind::Star {
+            entity.insert((bevy::light::NotShadowCaster, bevy::light::NotShadowReceiver));
+        } else if matches!(body.kind, Kind::Asteroid | Kind::Comet)
+            && resolved.quality != LightingQuality::High
+        {
+            entity.insert(bevy::light::NotShadowCaster);
+        }
     }
     // Despawn visuals whose body has left the world.
     let live: std::collections::HashSet<BodyId> =
@@ -396,7 +456,7 @@ pub fn reconcile_body_visuals(
 /// Writes local-frame transforms for every [`BodyVisual`] from physics.
 ///
 /// Position comes from `FrameOrigin::to_local`; scale is
-/// [`visual_scale`] of the body's radius (unit mesh; ships at 0.6x).
+/// [`visual_scale`] of the body's radius (unit mesh; ships at 0.25x).
 /// Rotation is preserved — orientation animation is a game
 /// concern. Bodies that vanished keep their last transform until reconcile
 /// despawns them.
@@ -471,8 +531,9 @@ mod tests {
     #[test]
     fn materials_distinct_per_kind() {
         let star = material_for_kind(Kind::Star, 0);
-        assert!(max_channel(star.emissive) > 1.0, "star must be HDR emissive");
-        assert!(star.unlit);
+        assert!(max_channel(star.emissive) > 1e5, "star must be HDR emissive");
+        assert!(!star.unlit, "unlit stars render black (emissive ignored)");
+        assert_eq!(star.base_color, Color::BLACK);
         let planet = material_for_kind(Kind::Planet, 0);
         let moon = material_for_kind(Kind::Moon, 0);
         assert_ne!(planet.base_color, moon.base_color);
@@ -495,16 +556,36 @@ mod tests {
     }
 
     #[test]
-    fn visual_scale_ships_are_sixty_percent() {
-        assert_eq!(visual_scale(Kind::Ship, 20.0), 12.0);
-        assert_eq!(visual_scale(Kind::Planet, 100_000.0), 100_000.0);
-        assert_eq!(visual_scale(Kind::Star, 7_000_000.0), 7_000_000.0);
-        // Radius floor: degenerate bodies still render at >= 1 m.
-        assert_eq!(visual_scale(Kind::Ship, 0.0), 0.6);
+    fn star_material_is_lit_hdr_emissive() {
+        // spec §7.3.6: both profiles lit, black base, emissive > 1e5,
+        // hot blue > red, cool red > blue, exposed above bloom 1.5.
+        let exposure = bevy::camera::Exposure::SUNLIGHT.exposure();
+        let hot = material_for_kind(Kind::Star, 0);
+        let cool = material_for_kind(Kind::Star, 1);
+        for star in [&hot, &cool] {
+            assert!(!star.unlit);
+            assert_eq!(star.base_color, Color::BLACK);
+            assert!(max_channel(star.emissive) > 1e5);
+            assert!(max_channel(star.emissive) * exposure > 1.5, "star must bloom");
+        }
+        assert!(hot.emissive.blue > hot.emissive.red, "hot star must be blue-white");
+        assert!(cool.emissive.red > cool.emissive.blue, "cool star must be warm");
+        // Ship emissive is far below the bloom threshold at EV15.
+        let ship = material_for_kind(Kind::Ship, 0);
+        assert!(max_channel(ship.emissive) * exposure < 1.5, "ship must not bloom");
     }
 
     #[test]
-    fn headless_ship_sync_uses_sixty_percent_scale() {
+    fn visual_scale_ships_are_quarter() {
+        assert_eq!(visual_scale(Kind::Ship, 20.0), 5.0);
+        assert_eq!(visual_scale(Kind::Planet, 100_000.0), 100_000.0);
+        assert_eq!(visual_scale(Kind::Star, 7_000_000.0), 7_000_000.0);
+        // Radius floor: degenerate bodies still render at >= 1 m.
+        assert_eq!(visual_scale(Kind::Ship, 0.0), 0.25);
+    }
+
+    #[test]
+    fn headless_ship_sync_uses_quarter_scale() {
         let mut app = make_app(vec![body(Kind::Ship, 20.0)]);
         app.update();
         app.update();
@@ -514,7 +595,39 @@ mod tests {
             .iter(app.world())
             .map(|t| t.scale)
             .collect();
-        assert_eq!(scales, vec![Vec3::splat(12.0)]);
+        assert_eq!(scales, vec![Vec3::splat(5.0)]);
+    }
+
+    #[test]
+    fn headless_shadow_caster_tags() {
+        // Default (Medium) preset: star is NotShadowCaster (+receiver),
+        // asteroid is NotShadowCaster, planet casts (no tag).
+        let mut app = make_app(vec![
+            body(Kind::Star, 7_000_000.0),
+            body(Kind::Planet, 100_000.0),
+            body(Kind::Asteroid, 1_000.0),
+        ]);
+        app.update();
+        app.update();
+        let mut tags = Vec::new();
+        for (visual, caster, receiver) in app
+            .world_mut()
+            .query_filtered::<
+                (
+                    &BodyVisual,
+                    Option<&bevy::light::NotShadowCaster>,
+                    Option<&bevy::light::NotShadowReceiver>,
+                ),
+                With<BodyVisual>,
+            >()
+            .iter(app.world())
+        {
+            tags.push((visual.kind, caster.is_some(), receiver.is_some()));
+        }
+        tags.sort_by_key(|(kind, _, _)| format!("{kind:?}"));
+        assert!(tags.contains(&(Kind::Star, true, true)), "tags: {tags:?}");
+        assert!(tags.contains(&(Kind::Planet, false, false)), "tags: {tags:?}");
+        assert!(tags.contains(&(Kind::Asteroid, true, false)), "tags: {tags:?}");
     }
 
     #[test]

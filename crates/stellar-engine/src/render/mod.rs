@@ -19,5 +19,9 @@ pub mod starfield;
 
 pub use body_render::{BodyRenderPlugin, BodyVisual, PhysicsState};
 pub use frame_origin::FrameOrigin;
-pub use lighting::{LightingPlugin, StarLight, StarLightSettings};
+pub use lighting::{
+    LightingPlatformCaps, LightingPlugin, LightingQuality, ResolvedLighting, StarLight,
+    StarLightProfile, StarLightProfiles, StarLightSettings, bloom_for, cascade_config_for,
+    default_exposure, illuminance_at, resolve_preset, select_dominant_star, star_light_direction,
+};
 pub use starfield::{Starfield, StarfieldPlugin, StarfieldSettings};

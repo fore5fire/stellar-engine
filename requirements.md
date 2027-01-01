@@ -1,7 +1,7 @@
 [ ] LOD support
 [ ] First person walking around ship, station, world (city), world (nature)
 [ ] Interacting with things and people on ships or world
-[ ] Third person ship view and controls
+[x] Third person ship view and controls
 [ ] Docking with vessels
 [ ] Docking with stations
 [ ] Seamless transition between space and plaentary bodies and orbital stations
@@ -11,10 +11,10 @@
 [ ] Hand to hand combat (melee weapon, long range weapon (phaser))
 [ ] Interstellar travel (warp)
 [ ] Seamless interplanetary and interstellar travel, including skybox painted with stars at correct in-universe placement, parallax, etc
-[ ] Orbiting stars, planets, moons
+[x] Orbiting stars, planets, moons
 [ ] Auto or manual pilot for dock, rendezvous, and travel
 [ ] Full, unrestricted relativistic kinematics. no speed limits
-[ ] appropriate prceision for massive scenes
+[x] appropriate prceision for massive scenes
 [ ] Quests, dialogue trees, fractions, relationships, hailing ships and stations
 [ ] Mining / resources
 [ ] Exploration (scanning celestial bodies to learn about them)
@@ -34,13 +34,13 @@
 [ ] animation blending
 [ ] animation adjustments for terrain and interactions
 [ ] lip sync to voice
-[ ] high precision n-body sim
+[x] high precision n-body sim
 [ ] planetary body destruction (ie roche limit, planetary collision, etc)
 [ ] ship and structure destruction
-[ ] 6-DoF ship control based on newtonian acceleration
+[x] 6-DoF ship control based on newtonian acceleration
 [ ] high fidelity, composable lighting techniques for ultra realistic scenes. include ray tracing and many others
 [ ] launcher with auto update
-[ ] game agnostic engine supports pluggable, composable, optional systems
+[x] game agnostic engine supports pluggable, composable, optional systems
 [ ] first game's assets from https://github.com/BachNewton/space-game-assets/releases
 
 

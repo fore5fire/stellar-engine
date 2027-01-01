@@ -150,7 +150,7 @@ pub fn material_for_kind(kind: Kind, index: usize) -> StandardMaterial {
         Kind::Comet => {
             // Icy blue-grey rock, slightly less rough than asteroids.
             StandardMaterial {
-                base_color: comet_tints()[index].into(),
+                base_color: comet_tints()[index],
                 perceptual_roughness: 0.7,
                 metallic: 0.0,
                 ..default()
@@ -311,13 +311,20 @@ fn build_octahedron_mesh() -> Mesh {
         let normal = (face[1] - face[0]).cross(face[2] - face[0]).normalize();
         positions.extend_from_slice(&face);
         normals.extend_from_slice(&[normal; 3]);
-        uvs.extend_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.5, 1.0)]);
+        uvs.extend_from_slice(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.5, 1.0),
+        ]);
     }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_indices(Indices::U32((0..24).collect()))
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_indices(Indices::U32((0..24).collect()))
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
 }
 
 fn build_assets(
@@ -361,6 +368,8 @@ fn build_assets(
 ///
 /// Runs every Update; cheap when nothing changed (one pass over bodies and
 /// one over existing visuals, both small for the intended N).
+/// Bevy systems take one parameter per resource/query; that is idiomatic.
+#[allow(clippy::too_many_arguments)]
 pub fn reconcile_body_visuals(
     mut commands: Commands,
     state: Option<Res<PhysicsState>>,
@@ -381,8 +390,7 @@ pub fn reconcile_body_visuals(
         quality.map_or(LightingQuality::Medium, |q| *q),
         caps.map_or_else(LightingPlatformCaps::native, |c| *c),
     );
-    let existing: std::collections::HashSet<BodyId> =
-        visuals.iter().map(|(_, v)| v.id).collect();
+    let existing: std::collections::HashSet<BodyId> = visuals.iter().map(|(_, v)| v.id).collect();
     for body in &state.world.bodies {
         if existing.contains(&body.id) {
             continue;
@@ -395,10 +403,8 @@ pub fn reconcile_body_visuals(
                 if let Some(cached) = assets.star_materials.get(&body.id) {
                     Some(cached.clone())
                 } else {
-                    let handle = materials.add(star_material(&profiles.profile_for(
-                        body.id,
-                        body.radius,
-                    )));
+                    let handle =
+                        materials.add(star_material(&profiles.profile_for(body.id, body.radius)));
                     assets.star_materials.insert(body.id, handle.clone());
                     Some(handle)
                 }
@@ -444,8 +450,7 @@ pub fn reconcile_body_visuals(
         }
     }
     // Despawn visuals whose body has left the world.
-    let live: std::collections::HashSet<BodyId> =
-        state.world.bodies.iter().map(|b| b.id).collect();
+    let live: std::collections::HashSet<BodyId> = state.world.bodies.iter().map(|b| b.id).collect();
     for (entity, visual) in &visuals {
         if !live.contains(&visual.id) {
             commands.entity(entity).despawn();
@@ -531,7 +536,10 @@ mod tests {
     #[test]
     fn materials_distinct_per_kind() {
         let star = material_for_kind(Kind::Star, 0);
-        assert!(max_channel(star.emissive) > 1e5, "star must be HDR emissive");
+        assert!(
+            max_channel(star.emissive) > 1e5,
+            "star must be HDR emissive"
+        );
         assert!(!star.unlit, "unlit stars render black (emissive ignored)");
         assert_eq!(star.base_color, Color::BLACK);
         let planet = material_for_kind(Kind::Planet, 0);
@@ -566,13 +574,25 @@ mod tests {
             assert!(!star.unlit);
             assert_eq!(star.base_color, Color::BLACK);
             assert!(max_channel(star.emissive) > 1e5);
-            assert!(max_channel(star.emissive) * exposure > 1.5, "star must bloom");
+            assert!(
+                max_channel(star.emissive) * exposure > 1.5,
+                "star must bloom"
+            );
         }
-        assert!(hot.emissive.blue > hot.emissive.red, "hot star must be blue-white");
-        assert!(cool.emissive.red > cool.emissive.blue, "cool star must be warm");
+        assert!(
+            hot.emissive.blue > hot.emissive.red,
+            "hot star must be blue-white"
+        );
+        assert!(
+            cool.emissive.red > cool.emissive.blue,
+            "cool star must be warm"
+        );
         // Ship emissive is far below the bloom threshold at EV15.
         let ship = material_for_kind(Kind::Ship, 0);
-        assert!(max_channel(ship.emissive) * exposure < 1.5, "ship must not bloom");
+        assert!(
+            max_channel(ship.emissive) * exposure < 1.5,
+            "ship must not bloom"
+        );
     }
 
     #[test]
@@ -612,22 +632,25 @@ mod tests {
         let mut tags = Vec::new();
         for (visual, caster, receiver) in app
             .world_mut()
-            .query_filtered::<
-                (
-                    &BodyVisual,
-                    Option<&bevy::light::NotShadowCaster>,
-                    Option<&bevy::light::NotShadowReceiver>,
-                ),
-                With<BodyVisual>,
-            >()
+            .query_filtered::<(
+                &BodyVisual,
+                Option<&bevy::light::NotShadowCaster>,
+                Option<&bevy::light::NotShadowReceiver>,
+            ), With<BodyVisual>>()
             .iter(app.world())
         {
             tags.push((visual.kind, caster.is_some(), receiver.is_some()));
         }
         tags.sort_by_key(|(kind, _, _)| format!("{kind:?}"));
         assert!(tags.contains(&(Kind::Star, true, true)), "tags: {tags:?}");
-        assert!(tags.contains(&(Kind::Planet, false, false)), "tags: {tags:?}");
-        assert!(tags.contains(&(Kind::Asteroid, true, false)), "tags: {tags:?}");
+        assert!(
+            tags.contains(&(Kind::Planet, false, false)),
+            "tags: {tags:?}"
+        );
+        assert!(
+            tags.contains(&(Kind::Asteroid, true, false)),
+            "tags: {tags:?}"
+        );
     }
 
     #[test]
@@ -652,7 +675,10 @@ mod tests {
 
     #[test]
     fn headless_reconcile_and_sync() {
-        let mut app = make_app(vec![body(Kind::Planet, 100_000.0), body(Kind::Star, 7_000_000.0)]);
+        let mut app = make_app(vec![
+            body(Kind::Planet, 100_000.0),
+            body(Kind::Star, 7_000_000.0),
+        ]);
         app.update();
         app.update(); // second pass: assets built on first, spawns land after
         let mut count = 0;

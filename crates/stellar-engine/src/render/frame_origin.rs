@@ -129,7 +129,7 @@ impl FrameOrigin {
     /// [`to_local`](Self::to_local) call is at most this value.
     pub fn local_rounding_bound(local_magnitude: f64) -> f64 {
         // ulp(x) = 2^(floor(log2(x)) - 23) for f32; 0 for x == 0.
-        if !(local_magnitude > 0.0) || !local_magnitude.is_finite() {
+        if local_magnitude <= 0.0 || !local_magnitude.is_finite() {
             return 0.0;
         }
         let exponent = local_magnitude.log2().floor() as i32;
@@ -165,9 +165,16 @@ mod tests {
         assert!(err < 1.0e-3, "round-trip error {err} m");
         // Contrast: storing the raw barycentric coordinate in f32 loses
         // ~tens of metres at this distance.
-        let raw = DVec3::new(pos.x as f32 as f64, pos.y as f32 as f64, pos.z as f32 as f64);
+        let raw = DVec3::new(
+            pos.x as f32 as f64,
+            pos.y as f32 as f64,
+            pos.z as f32 as f64,
+        );
         let raw_err = (raw - pos).length();
-        assert!(raw_err > 1.0, "expected raw f32 storage to be lossy, got {raw_err}");
+        assert!(
+            raw_err > 1.0,
+            "expected raw f32 storage to be lossy, got {raw_err}"
+        );
     }
 
     #[test]

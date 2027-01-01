@@ -380,13 +380,12 @@ fn respawn_on_impact(state: &mut PhysicsState, ship_id: BodyId, control: &mut Sh
 
 /// Thrust along the ship's attitude axes: W/S forward, A/D strafe, R/F up.
 /// No drag, no terminal velocity, no speed cap — pure Newtonian acceleration.
-fn apply_thrust(state: &mut ResMut<PhysicsState>, keys: &ButtonInput<KeyCode>, control: &ShipControl) {
-    let Some(ship_index) = state
-        .world
-        .bodies
-        .iter()
-        .position(|b| b.kind == Kind::Ship)
-    else {
+fn apply_thrust(
+    state: &mut ResMut<PhysicsState>,
+    keys: &ButtonInput<KeyCode>,
+    control: &ShipControl,
+) {
+    let Some(ship_index) = state.world.bodies.iter().position(|b| b.kind == Kind::Ship) else {
         return;
     };
     let boost = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
@@ -418,12 +417,8 @@ fn apply_thrust(state: &mut ResMut<PhysicsState>, keys: &ButtonInput<KeyCode>, c
     }
     // Ship forward is +Z in the attitude frame; thrust follows the ship.
     let rotated = control.orientation * dir.normalize();
-    state.world.bodies[ship_index].external_accel = Vec3d::new(
-        rotated.x as f64,
-        rotated.y as f64,
-        rotated.z as f64,
-    ) * THRUST
-        * boost;
+    state.world.bodies[ship_index].external_accel =
+        Vec3d::new(rotated.x as f64, rotated.y as f64, rotated.z as f64) * THRUST * boost;
 }
 
 fn recenter_on_ship(state: Res<PhysicsState>, mut origin: ResMut<FrameOrigin>) {
@@ -578,11 +573,7 @@ fn update_predicted_orbit(
     assets: Option<Res<OrbitMarkerAssets>>,
     mut markers: Query<(Entity, &mut Transform, &PredictedOrbit)>,
 ) {
-    let ship = state
-        .world
-        .bodies
-        .iter()
-        .find(|b| b.kind == Kind::Ship);
+    let ship = state.world.bodies.iter().find(|b| b.kind == Kind::Ship);
     let central = ship.and_then(|ship| {
         state
             .world
@@ -638,10 +629,7 @@ fn update_predicted_orbit(
     // Marker radius: a small fraction of the farthest sample's
     // distance from the local origin, floored and capped so markers
     // stay findable at any orbit size.
-    let a = points
-        .iter()
-        .map(|p| p.length())
-        .fold(0.0f32, f32::max);
+    let a = points.iter().map(|p| p.length()).fold(0.0f32, f32::max);
     let radius = (a * 0.004).clamp(1000.0, 1.0e6);
     let mut seen = std::collections::HashSet::new();
     for (entity, mut transform, marker) in &mut markers {
@@ -699,15 +687,17 @@ mod tests {
     #[test]
     fn hyperbolic_state_has_no_predicted_orbit() {
         let origin = FrameOrigin::default();
-        assert!(predicted_orbit_points(
-            Vec3d::new(1.0e8, 0.0, 0.0),
-            Vec3d::new(0.0, 1.0e6, 0.0), // far above escape speed
-            Vec3d::ZERO,
-            Vec3d::ZERO,
-            1.0e27,
-            &origin,
-        )
-        .is_none());
+        assert!(
+            predicted_orbit_points(
+                Vec3d::new(1.0e8, 0.0, 0.0),
+                Vec3d::new(0.0, 1.0e6, 0.0), // far above escape speed
+                Vec3d::ZERO,
+                Vec3d::ZERO,
+                1.0e27,
+                &origin,
+            )
+            .is_none()
+        );
     }
 }
 
@@ -745,7 +735,12 @@ fn update_hud(
             let db = (b.position - ship.position).length_squared();
             da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         })
-        .map(|nearest| (nearest.name.clone(), (ship.velocity - nearest.velocity).length()))
+        .map(|nearest| {
+            (
+                nearest.name.clone(),
+                (ship.velocity - nearest.velocity).length(),
+            )
+        })
         .unwrap_or_else(|| ("none".into(), ship.velocity.length()));
     let barycentric_speed = ship.velocity.length();
     text.0 = format!(

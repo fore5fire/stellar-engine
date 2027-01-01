@@ -47,8 +47,8 @@
 //!   (1-px core, 2x2 px maximum); a shader/instanced-point field is a
 //!   possible upgrade if needed.
 
-use bevy::prelude::*;
 use bevy::asset::RenderAssetUsages;
+use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, Face, TextureDimension, TextureFormat};
 
 /// Local-space radius of the starfield sphere, in metres. Keep this
@@ -83,7 +83,7 @@ pub struct StarfieldSettings {
 impl Default for StarfieldSettings {
     fn default() -> Self {
         Self {
-            seed: 0x51_7A_11_5E_5,
+            seed: 0x0005_17A1_15E5,
             width: DEFAULT_TEXTURE_WIDTH,
             height: DEFAULT_TEXTURE_HEIGHT,
             star_count: DEFAULT_STAR_COUNT,
@@ -121,12 +121,7 @@ impl SplitMix64 {
 /// magnitude variation in size that a uniform single pixel cannot
 /// express, without the oversized 3x3/5x5 px blobs that filled the
 /// frame at 2048x1024.
-pub fn generate_starfield_data(
-    width: u32,
-    height: u32,
-    star_count: usize,
-    seed: u64,
-) -> Vec<u8> {
+pub fn generate_starfield_data(width: u32, height: u32, star_count: usize, seed: u64) -> Vec<u8> {
     let mut data = vec![0u8; width as usize * height as usize * 4];
     if width == 0 || height == 0 {
         return data;
@@ -139,9 +134,9 @@ pub fn generate_starfield_data(
         let brightness = rng.next_f32().powf(3.0);
         let intensity = 60.0 + 195.0 * brightness;
         let (r, g, b) = match rng.next_f32() {
-            v if v < 0.3 => (0.75, 0.85, 1.0),  // blue-white
-            v if v < 0.7 => (1.0, 1.0, 1.0),    // white
-            _ => (1.0, 0.9, 0.7),               // warm
+            v if v < 0.3 => (0.75, 0.85, 1.0), // blue-white
+            v if v < 0.7 => (1.0, 1.0, 1.0),   // white
+            _ => (1.0, 0.9, 0.7),              // warm
         };
         // 1-px core for every star; the brightest additionally fill the
         // neighbouring 2x2 px block with soft falloff (core brightest,
@@ -165,7 +160,7 @@ pub fn generate_starfield_data(
         }
     }
     // Alpha is unused (opaque material) but keep it defined.
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     data
@@ -176,12 +171,7 @@ fn blend(existing: u8, incoming: u8) -> u8 {
 }
 
 /// Builds the starfield [`Image`] asset from [`generate_starfield_data`].
-pub fn generate_starfield_texture(
-    width: u32,
-    height: u32,
-    star_count: usize,
-    seed: u64,
-) -> Image {
+pub fn generate_starfield_texture(width: u32, height: u32, star_count: usize, seed: u64) -> Image {
     Image::new(
         Extent3d {
             width,
@@ -303,7 +293,9 @@ mod tests {
     fn texture_has_stars_on_black_background() {
         let data = generate_starfield_data(256, 128, 500, 7);
         let lit = data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
             .count();
         assert!(lit > 100, "expected many lit pixels, got {lit}");
@@ -318,11 +310,16 @@ mod tests {
         // a small texture) and at most 4 per star.
         let data = generate_starfield_data(1024, 512, 200, 7);
         let lit = data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
             .count();
         assert!(lit >= 150, "every star must draw a core: lit={lit}");
-        assert!(lit <= 200 * 4, "footprint must be at most 2x2 px: lit={lit}");
+        assert!(
+            lit <= 200 * 4,
+            "footprint must be at most 2x2 px: lit={lit}"
+        );
     }
 
     #[test]

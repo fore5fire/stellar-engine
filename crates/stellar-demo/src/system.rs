@@ -39,7 +39,11 @@ struct Rng(u64);
 impl Rng {
     fn new(seed: u64) -> Self {
         // xorshift state must never be zero.
-        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -79,13 +83,7 @@ impl Rng {
 /// `mean_anomaly` (phase) is measured from periapsis. The eccentric
 /// anomaly is solved by Newton iteration (5 passes, starting from M).
 /// Returns `(position, velocity)`.
-fn keplerian_to_state(
-    mu: f64,
-    a: f64,
-    e: f64,
-    incl: f64,
-    mean_anomaly: f64,
-) -> (Vec3d, Vec3d) {
+fn keplerian_to_state(mu: f64, a: f64, e: f64, incl: f64, mean_anomaly: f64) -> (Vec3d, Vec3d) {
     // Solve Kepler's equation M = E - e*sin(E).
     let mut eccentric_anomaly = mean_anomaly;
     for _ in 0..5 {
@@ -165,19 +163,70 @@ struct PlanetSpec {
 const PLANETS: &[PlanetSpec] = &[
     // Periapsides a*(1-e): 2.985e8, 3.610e8, 4.704e8, 5.700e8, 7.104e8,
     // 8.730e8 m — all outside the binary apastron (2.714e8 m) + 2.5e7 m.
-    PlanetSpec { name: "Veyra",   a: 3.00e8, e: 0.005, incl_deg:  1.0, radius: 2.4e5, mass: 8.0e23, moons: 1, phase: 2.6 },
-    PlanetSpec { name: "Ondine",  a: 3.80e8, e: 0.05, incl_deg: -2.0, radius: 3.0e5, mass: 2.0e24, moons: 0, phase: 0.4 },
-    PlanetSpec { name: "Corvina", a: 4.80e8, e: 0.02, incl_deg:  0.5, radius: 8.0e5, mass: 5.0e25, moons: 4, phase: 4.6 },
-    PlanetSpec { name: "Thalia",  a: 6.00e8, e: 0.05, incl_deg:  2.5, radius: 6.5e5, mass: 2.0e25, moons: 2, phase: 1.7 },
-    PlanetSpec { name: "Kestrel", a: 7.40e8, e: 0.04, incl_deg: -1.5, radius: 3.5e5, mass: 6.0e24, moons: 2, phase: 5.9 },
-    PlanetSpec { name: "Sirocco", a: 9.00e8, e: 0.03, incl_deg:  3.0, radius: 4.5e5, mass: 1.2e25, moons: 3, phase: 3.1 },
+    PlanetSpec {
+        name: "Veyra",
+        a: 3.00e8,
+        e: 0.005,
+        incl_deg: 1.0,
+        radius: 2.4e5,
+        mass: 8.0e23,
+        moons: 1,
+        phase: 2.6,
+    },
+    PlanetSpec {
+        name: "Ondine",
+        a: 3.80e8,
+        e: 0.05,
+        incl_deg: -2.0,
+        radius: 3.0e5,
+        mass: 2.0e24,
+        moons: 0,
+        phase: 0.4,
+    },
+    PlanetSpec {
+        name: "Corvina",
+        a: 4.80e8,
+        e: 0.02,
+        incl_deg: 0.5,
+        radius: 8.0e5,
+        mass: 5.0e25,
+        moons: 4,
+        phase: 4.6,
+    },
+    PlanetSpec {
+        name: "Thalia",
+        a: 6.00e8,
+        e: 0.05,
+        incl_deg: 2.5,
+        radius: 6.5e5,
+        mass: 2.0e25,
+        moons: 2,
+        phase: 1.7,
+    },
+    PlanetSpec {
+        name: "Kestrel",
+        a: 7.40e8,
+        e: 0.04,
+        incl_deg: -1.5,
+        radius: 3.5e5,
+        mass: 6.0e24,
+        moons: 2,
+        phase: 5.9,
+    },
+    PlanetSpec {
+        name: "Sirocco",
+        a: 9.00e8,
+        e: 0.03,
+        incl_deg: 3.0,
+        radius: 4.5e5,
+        mass: 1.2e25,
+        moons: 3,
+        phase: 3.1,
+    },
 ];
 
 /// The binary stars: (name, mass kg, radius m).
-const STARS: &[(&str, f64, f64)] = &[
-    ("Astraea", 1.2e29, 6.0e6),
-    ("Vesper", 3.0e28, 3.2e6),
-];
+const STARS: &[(&str, f64, f64)] = &[("Astraea", 1.2e29, 6.0e6), ("Vesper", 3.0e28, 3.2e6)];
 
 const BINARY_ECCENTRICITY: f64 = 0.15;
 
@@ -229,7 +278,14 @@ pub fn build_pocket_system() -> PhysicsWorld {
             spec.phase,
         );
         planet_states.push((pos, vel));
-        world.add(make_body(spec.name, Kind::Planet, spec.mass, spec.radius, pos, vel));
+        world.add(make_body(
+            spec.name,
+            Kind::Planet,
+            spec.mass,
+            spec.radius,
+            pos,
+            vel,
+        ));
     }
 
     for (spec, (planet_pos, planet_vel)) in PLANETS.iter().zip(planet_states.iter()) {
@@ -239,8 +295,7 @@ pub fn build_pocket_system() -> PhysicsWorld {
             // zone), prograde circular orbit.
             let dist = spec.radius * rng.range(3.6, 8.0);
             // Phases spaced around the orbit so moons never start stacked.
-            let phase = (k as f64) * 2.0 * PI / spec.moons as f64
-                + rng.range(-0.3, 0.3);
+            let phase = (k as f64) * 2.0 * PI / spec.moons as f64 + rng.range(-0.3, 0.3);
             let incl = rng.range(-5.0, 5.0).to_radians();
             let (off_pos, off_vel) = keplerian_to_state(G * spec.mass, dist, 0.0, incl, phase);
             let radius = if spec.moons == 4 && k == 0 {
@@ -401,14 +456,20 @@ fn deoverlap(world: &mut PhysicsWorld) {
                 }
                 found_overlap = true;
                 // Rotate the smaller, rotatable body by a fixed angle.
-                let target = if rotatable(kj) && (!rotatable(ki) || world.bodies[j].mass <= world.bodies[i].mass) {
+                let target = if rotatable(kj)
+                    && (!rotatable(ki) || world.bodies[j].mass <= world.bodies[i].mass)
+                {
                     j
                 } else if rotatable(ki) {
                     i
                 } else {
                     // Neither rotatable (e.g. planet vs star): rotate the
                     // lighter body regardless; planets keep their a/e.
-                    if world.bodies[j].mass < world.bodies[i].mass { j } else { i }
+                    if world.bodies[j].mass < world.bodies[i].mass {
+                        j
+                    } else {
+                        i
+                    }
                 };
                 let angle: f64 = 0.37;
                 let (cos_a, sin_a) = (angle.cos(), angle.sin());
@@ -500,7 +561,11 @@ mod tests {
         let world = build_pocket_system();
         let mut seen = std::collections::HashSet::new();
         for body in &world.bodies {
-            assert!(seen.insert(body.name.clone()), "duplicate name {}", body.name);
+            assert!(
+                seen.insert(body.name.clone()),
+                "duplicate name {}",
+                body.name
+            );
         }
         let planets: Vec<&Body> = world
             .bodies
@@ -911,7 +976,11 @@ mod tests {
     #[test]
     fn recommended_softening_is_half_min_radius() {
         let world = build_pocket_system();
-        let min_radius = world.bodies.iter().map(|b| b.radius).fold(f64::INFINITY, f64::min);
+        let min_radius = world
+            .bodies
+            .iter()
+            .map(|b| b.radius)
+            .fold(f64::INFINITY, f64::min);
         assert_eq!(recommended_softening(&world), 0.5 * min_radius);
         assert_eq!(min_radius, 20.0, "ship should be the smallest body");
     }
@@ -1089,13 +1158,16 @@ mod tests {
     #[test]
     fn ten_minutes_energy_drift_below_1e_minus_4() {
         let result = run_soak(1.0, 600.0, 60, 1.0e-4);
-        let final_drift = (result.final_energy - result.initial_energy).abs()
-            / result.initial_energy.abs();
+        let final_drift =
+            (result.final_energy - result.initial_energy).abs() / result.initial_energy.abs();
         eprintln!(
             "ten_minutes: steps={} E0={:.6e} J E={:.6e} J max_drift={:.3e} final_drift={:.3e}",
             result.steps, result.initial_energy, result.final_energy, result.max_drift, final_drift
         );
-        assert!(final_drift < 1.0e-4, "final energy drift {final_drift:.3e} >= 1e-4");
+        assert!(
+            final_drift < 1.0e-4,
+            "final energy drift {final_drift:.3e} >= 1e-4"
+        );
     }
 
     /// Two-hour stability soak: 7200 s of sim time at dt=5.0 s (1440
@@ -1112,12 +1184,15 @@ mod tests {
     #[ignore = "2-hour (7200 s sim) soak: run in release with -- --ignored stability_2h"]
     fn stability_2h() {
         let result = run_soak(5.0, 7200.0, 60, 1.0e-3);
-        let final_drift = (result.final_energy - result.initial_energy).abs()
-            / result.initial_energy.abs();
+        let final_drift =
+            (result.final_energy - result.initial_energy).abs() / result.initial_energy.abs();
         eprintln!(
             "stability_2h: steps={} E0={:.6e} J E={:.6e} J max_drift={:.3e} final_drift={:.3e}",
             result.steps, result.initial_energy, result.final_energy, result.max_drift, final_drift
         );
-        assert!(final_drift < 1.0e-3, "final energy drift {final_drift:.3e} >= 1e-3 (0.1%)");
+        assert!(
+            final_drift < 1.0e-3,
+            "final energy drift {final_drift:.3e} >= 1e-3 (0.1%)"
+        );
     }
 }

@@ -168,10 +168,14 @@ pub fn star_light_direction(sample_f64: DVec3, star_position_f64: DVec3) -> Opti
         return None;
     }
     let len = d.length();
-    if !(len > 0.0) || !len.is_finite() {
+    if len <= 0.0 || !len.is_finite() {
         return None;
     }
-    let dir = Vec3::new(d.x as f32 / len as f32, d.y as f32 / len as f32, d.z as f32 / len as f32);
+    let dir = Vec3::new(
+        d.x as f32 / len as f32,
+        d.y as f32 / len as f32,
+        d.z as f32 / len as f32,
+    );
     if dir.is_finite() && dir.length_squared() > f32::EPSILON {
         Some(dir.normalize())
     } else {
@@ -288,13 +292,25 @@ pub fn resolve_preset(quality: LightingQuality, caps: LightingPlatformCaps) -> R
 /// it is unused while `shadow_maps_enabled` is false.
 pub fn cascade_config_for(resolved: ResolvedLighting, dominant: bool) -> CascadeShadowConfig {
     let (num_cascades, first_far, max_distance) = if dominant {
-        (resolved.dominant_cascades, 1.0e4, resolved.dominant_max_distance)
+        (
+            resolved.dominant_cascades,
+            1.0e4,
+            resolved.dominant_max_distance,
+        )
     } else {
-        (resolved.secondary_cascades.max(1), 2.0e6, resolved.secondary_max_distance)
+        (
+            resolved.secondary_cascades.max(1),
+            2.0e6,
+            resolved.secondary_max_distance,
+        )
     };
     // A single cascade ignores first_cascade_far_bound; set it equal to
     // the max for clarity, as in spec §3.2.
-    let first_far = if num_cascades == 1 { max_distance } else { first_far };
+    let first_far = if num_cascades == 1 {
+        max_distance
+    } else {
+        first_far
+    };
     CascadeShadowConfigBuilder {
         num_cascades,
         minimum_distance: 1.0,
@@ -396,6 +412,7 @@ pub fn apply_ambient_light(
 /// Reconciles `DirectionalLight` entities with star bodies, and each
 /// frame recomputes illuminance, f64 direction, dominance, shadow
 /// enablement and cascade config from the current star positions.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_star_lights(
     mut commands: Commands,
     state: Option<Res<PhysicsState>>,
@@ -421,10 +438,11 @@ pub fn sync_star_lights(
         quality.map_or(LightingQuality::Medium, |q| *q),
         caps.map_or_else(LightingPlatformCaps::native, |c| *c),
     );
-    if let Some(shadow_map) = shadow_map.as_deref_mut() {
-        if shadow_map.size != resolved.shadow_map_size {
-            shadow_map.size = resolved.shadow_map_size;
-        }
+    if let Some(shadow_map) = shadow_map
+        .as_deref_mut()
+        .filter(|s| s.size != resolved.shadow_map_size)
+    {
+        shadow_map.size = resolved.shadow_map_size;
     }
     let stars: Vec<_> = state
         .world
@@ -516,7 +534,11 @@ pub fn sync_star_lights(
             // sample), which is the direction a DirectionalLight shines
             // in. Use X as up when the direction is near-vertical so
             // look_to stays well-conditioned.
-            let up = if dir.dot(Vec3::Y).abs() > 0.9999 { Vec3::X } else { Vec3::Y };
+            let up = if dir.dot(Vec3::Y).abs() > 0.9999 {
+                Vec3::X
+            } else {
+                Vec3::Y
+            };
             transform.look_to(dir, up);
         }
         // Zero/non-finite direction: keep the previous orientation.
@@ -533,6 +555,9 @@ pub fn sync_star_lights(
 /// before this system ever runs, so a fill-only-if-missing check would
 /// never take effect. Customised values outside those defaults are
 /// left alone.
+/// The camera query lists every post-processing component the spec
+/// manages; a type alias would obscure which components are touched.
+#[allow(clippy::type_complexity)]
 pub fn ensure_camera_post_settings(
     mut commands: Commands,
     settings: Res<StarLightSettings>,
@@ -623,7 +648,11 @@ impl Plugin for LightingPlugin {
         }
         app.add_systems(
             Update,
-            (apply_ambient_light, sync_star_lights, ensure_camera_post_settings),
+            (
+                apply_ambient_light,
+                sync_star_lights,
+                ensure_camera_post_settings,
+            ),
         );
     }
 }
@@ -649,7 +678,8 @@ mod tests {
             illuminance_at(&vesper, 3.0e8, 3.2e6)
         );
         assert!(
-            ((illuminance_at(&astraea, 3.0e8, 6.0e6) / illuminance_at(&vesper, 3.0e8, 3.2e6)) - 5.0)
+            ((illuminance_at(&astraea, 3.0e8, 6.0e6) / illuminance_at(&vesper, 3.0e8, 3.2e6))
+                - 5.0)
                 .abs()
                 < 0.01
         );
@@ -660,10 +690,7 @@ mod tests {
         // Clamps: huge distance -> E_MIN, inside the star / zero / NaN -> E_MAX, never NaN.
         assert_eq!(illuminance_at(&astraea, 1.0e12, 6.0e6), E_MIN_LUX as f32);
         assert_eq!(illuminance_at(&astraea, 0.0, 6.0e6), E_MAX_LUX as f32);
-        assert_eq!(
-            illuminance_at(&astraea, f64::NAN, 6.0e6),
-            E_MAX_LUX as f32
-        );
+        assert_eq!(illuminance_at(&astraea, f64::NAN, 6.0e6), E_MAX_LUX as f32);
         assert!(illuminance_at(&astraea, f64::INFINITY, 6.0e6).is_finite());
     }
 
@@ -717,10 +744,16 @@ mod tests {
         assert!(dir.dot(Vec3::NEG_X) > 0.999_999, "dir {dir:?}");
         let d = sample - star;
         let expected = Vec3::new(d.x as f32 / d.length() as f32, 0.0, 0.0);
-        assert!((dir - expected).length() < 1e-6, "dir {dir:?} expected {expected:?}");
+        assert!(
+            (dir - expected).length() < 1e-6,
+            "dir {dir:?} expected {expected:?}"
+        );
         // Zero / non-finite: None (caller keeps previous orientation).
         assert_eq!(star_light_direction(star, star), None);
-        assert_eq!(star_light_direction(DVec3::new(f64::NAN, 0.0, 0.0), star), None);
+        assert_eq!(
+            star_light_direction(DVec3::new(f64::NAN, 0.0, 0.0), star),
+            None
+        );
     }
 
     #[test]
@@ -737,9 +770,11 @@ mod tests {
         let old_ev = Exposure {
             ev100: 125.0f32.log2(),
         };
-        let old_radiance =
-            (0.6 / std::f32::consts::PI * 100_000.0) * old_ev.exposure();
-        assert!(old_radiance > 100.0, "old exposure must fail the calibration");
+        let old_radiance = (0.6 / std::f32::consts::PI * 100_000.0) * old_ev.exposure();
+        assert!(
+            old_radiance > 100.0,
+            "old exposure must fail the calibration"
+        );
     }
 
     #[test]
@@ -769,16 +804,19 @@ mod tests {
         let medium_webgl = resolve_preset(LightingQuality::Medium, webgl);
         assert_eq!(medium_webgl.dominant_cascades, 1);
         // Cascade bounds match the spec §3.2 shapes.
-        assert_eq!(
-            cascade_config_for(medium, true).bounds,
-            vec![1.0e4, 2.0e6]
-        );
+        assert_eq!(cascade_config_for(medium, true).bounds, vec![1.0e4, 2.0e6]);
         assert_eq!(cascade_config_for(high, true).bounds.len(), 4);
         assert_eq!(cascade_config_for(high, false).bounds, vec![2.0e6]);
         // Bloom threshold is 1.5 on every preset.
-        for quality in [LightingQuality::Low, LightingQuality::Medium, LightingQuality::High] {
+        for quality in [
+            LightingQuality::Low,
+            LightingQuality::Medium,
+            LightingQuality::High,
+        ] {
             assert_eq!(
-                bloom_for(resolve_preset(quality, native)).prefilter.threshold,
+                bloom_for(resolve_preset(quality, native))
+                    .prefilter
+                    .threshold,
                 1.5
             );
         }
@@ -811,10 +849,8 @@ mod tests {
         // A planet must not get a light.
         world.add(Body::new(BodyId(3), "planet", Kind::Planet, 1.0e24, 1.0e5));
         app.insert_resource(PhysicsState::new(world));
-        app.world_mut().spawn((
-            Camera3d::default(),
-            Transform::from_xyz(0.0, 0.0, 0.0),
-        ));
+        app.world_mut()
+            .spawn((Camera3d::default(), Transform::from_xyz(0.0, 0.0, 0.0)));
         app.update();
         app.update(); // spawn lands after first pass
 
@@ -854,10 +890,8 @@ mod tests {
         profiles.insert(BodyId(2), StarLightProfile::vesper());
         app.insert_resource(profiles);
         app.insert_resource(PhysicsState::new(world));
-        app.world_mut().spawn((
-            Camera3d::default(),
-            Transform::from_xyz(0.0, 0.0, 0.0),
-        ));
+        app.world_mut()
+            .spawn((Camera3d::default(), Transform::from_xyz(0.0, 0.0, 0.0)));
         app.update();
         app.update();
         let mut casters = 0;
@@ -892,15 +926,18 @@ mod tests {
         assert!(world.get::<Tonemapping>(camera).is_some());
         assert!(world.get::<Exposure>(camera).is_some());
         assert!(world.get::<Hdr>(camera).is_some());
-        assert_eq!(world.get::<Tonemapping>(camera).unwrap(), &Tonemapping::AcesFitted);
-        assert_eq!(world.get::<Exposure>(camera).unwrap().ev100, 15.0);
         assert_eq!(
-            world.get::<Bloom>(camera).unwrap().prefilter.threshold,
-            1.5
+            world.get::<Tonemapping>(camera).unwrap(),
+            &Tonemapping::AcesFitted
         );
+        assert_eq!(world.get::<Exposure>(camera).unwrap().ev100, 15.0);
+        assert_eq!(world.get::<Bloom>(camera).unwrap().prefilter.threshold, 1.5);
         let ambient = world.resource::<GlobalAmbientLight>();
         assert_eq!(ambient.brightness, 250.0);
-        assert_eq!(ambient.brightness, StarLightSettings::default().ambient_brightness);
+        assert_eq!(
+            ambient.brightness,
+            StarLightSettings::default().ambient_brightness
+        );
     }
 
     #[test]

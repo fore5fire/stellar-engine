@@ -96,3 +96,63 @@ fn small_craft_glb_loads_with_meshes_and_scenes() {
     assert!(scenes > 0, "Good Errand GLB must contain at least one scene");
     assert!(nodes > 0, "Good Errand GLB must contain at least one node");
 }
+
+#[test]
+fn derelict_glb_loads_with_meshes_and_scenes() {
+    let (meshes, scenes, nodes, materials) =
+        load_gltf_headless("common-resolve/space/derelict.glb");
+    eprintln!("derelict.glb: {meshes} meshes, {scenes} scenes, {nodes} nodes, {materials} materials");
+    assert!(meshes > 0, "Derelict GLB must contain at least one mesh");
+    assert!(scenes > 0, "Derelict GLB must contain at least one scene");
+    assert!(nodes > 0, "Derelict GLB must contain at least one node");
+}
+
+#[test]
+fn beacon_glb_loads_with_meshes_and_scenes() {
+    let (meshes, scenes, nodes, materials) =
+        load_gltf_headless("common-resolve/space/beacon.glb");
+    eprintln!("beacon.glb: {meshes} meshes, {scenes} scenes, {nodes} nodes, {materials} materials");
+    assert!(meshes > 0, "Beacon GLB must contain at least one mesh");
+    assert!(scenes > 0, "Beacon GLB must contain at least one scene");
+    assert!(nodes > 0, "Beacon GLB must contain at least one node");
+}
+
+#[test]
+fn satellite_a_glb_loads_with_meshes_and_scenes() {
+    let (meshes, scenes, nodes, materials) =
+        load_gltf_headless("common-resolve/space/satellite_a.glb");
+    eprintln!("satellite_a.glb: {meshes} meshes, {scenes} scenes, {nodes} nodes, {materials} materials");
+    assert!(meshes > 0, "Satellite A GLB must contain at least one mesh");
+    assert!(scenes > 0, "Satellite A GLB must contain at least one scene");
+    assert!(nodes > 0, "Satellite A GLB must contain at least one node");
+}
+
+#[test]
+fn shield_glb_loads_with_meshes_and_scenes() {
+    let (meshes, scenes, nodes, materials) =
+        load_gltf_headless("common-resolve/effects/shield.glb");
+    eprintln!("shield.glb: {meshes} meshes, {scenes} scenes, {nodes} nodes, {materials} materials");
+    assert!(meshes > 0, "Shield GLB must contain at least one mesh");
+    assert!(scenes > 0, "Shield GLB must contain at least one scene");
+    assert!(nodes > 0, "Shield GLB must contain at least one node");
+}
+
+#[test]
+fn fieldglass_glb_loads_with_meshes_and_scenes() {
+    let (meshes, scenes, nodes, materials) =
+        load_gltf_headless("common-resolve/equipment/fieldglass.glb");
+    eprintln!("fieldglass.glb: {meshes} meshes, {scenes} scenes, {nodes} nodes, {materials} materials");
+    assert!(meshes > 0, "Fieldglass GLB must contain at least one mesh");
+    assert!(scenes > 0, "Fieldglass GLB must contain at least one scene");
+    assert!(nodes > 0, "Fieldglass GLB must contain at least one node");
+}
+
+#[test]
+fn longreach_glb_loads_with_meshes_and_scenes() {
+    let (meshes, scenes, nodes, materials) =
+        load_gltf_headless("common-resolve/equipment/longreach.glb");
+    eprintln!("longreach.glb: {meshes} meshes, {scenes} scenes, {nodes} nodes, {materials} materials");
+    assert!(meshes > 0, "Longreach GLB must contain at least one mesh");
+    assert!(scenes > 0, "Longreach GLB must contain at least one scene");
+    assert!(nodes > 0, "Longreach GLB must contain at least one node");
+}

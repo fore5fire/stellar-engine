@@ -15,6 +15,7 @@
 //! * **Games depend on this crate; this crate never depends on a game.**
 
 pub mod physics;
+pub mod render;
 
 pub use physics::collision::{CollisionEvent, CollisionGrid, Hit, earliest_impact, time_of_impact};
 pub use physics::{Body, BodyId, PhysicsWorld, Vec3d};

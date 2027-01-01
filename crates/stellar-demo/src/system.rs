@@ -1,0 +1,847 @@
+//! Pocket solar system definition: a pure, deterministic builder.
+//!
+//! All initial state is derived from Keplerian elements (semi-major axis,
+//! eccentricity, inclination, mean anomaly) converted to Cartesian state
+//! vectors — never hand-picked velocities. The only randomness is a
+//! xorshift64 generator seeded with 42, so the system is bit-for-bit
+//! reproducible. See `docs/demo-system.md` for the design spec.
+//!
+//! Note on the binary: the spec lists a separation of 3.0e7 m *and* a
+//! period of ~2 h at the given stellar masses (1.2e29 + 3.0e28 kg).
+//! Kepler's third law makes those two mutually inconsistent (3.0e7 m
+//! would give a ~5.4-minute period), so the semi-major axis is derived
+//! from the 2 h period — the requirement the tests enforce — and the
+//! initial separation is a*(1 - e) ≈ 2.0e8 m at periapsis.
+
+use std::f64::consts::PI;
+
+use stellar_engine::physics::{Body, BodyId, G, Kind, PhysicsWorld, Vec3d};
+
+/// Fixed RNG seed for the whole system (docs/demo-system.md).
+const SEED: u64 = 42;
+
+/// Target binary period, seconds.
+const BINARY_PERIOD_S: f64 = 2.0 * 3600.0;
+
+/// Minimum gravitating-body mass: the n-body threshold (PLAN.md / spec).
+pub const MIN_GRAVITATING_MASS: f64 = 1.0e9;
+
+// ---------------------------------------------------------------------------
+// Deterministic RNG: xorshift64* (no external crates).
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        // xorshift state must never be zero.
+        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Uniform in [0, 1).
+    fn next_f64(&mut self) -> f64 {
+        // Top 53 bits -> [0, 1).
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Uniform in [lo, hi).
+    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.next_f64()
+    }
+
+    /// Log-uniform in [lo, hi].
+    fn range_log(&mut self, lo: f64, hi: f64) -> f64 {
+        (lo.ln() + (hi.ln() - lo.ln()) * self.next_f64()).exp()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keplerian elements -> Cartesian state vector.
+// ---------------------------------------------------------------------------
+
+/// Convert Keplerian elements to a position/velocity pair in an inertial
+/// frame whose node line is the x-axis and whose orbital plane is rotated
+/// by `incl` about x. The orbit is bound to a central mass `mu` (G*m).
+///
+/// `mean_anomaly` (phase) is measured from periapsis. The eccentric
+/// anomaly is solved by Newton iteration (5 passes, starting from M).
+/// Returns `(position, velocity)`.
+fn keplerian_to_state(
+    mu: f64,
+    a: f64,
+    e: f64,
+    incl: f64,
+    mean_anomaly: f64,
+) -> (Vec3d, Vec3d) {
+    // Solve Kepler's equation M = E - e*sin(E).
+    let mut eccentric_anomaly = mean_anomaly;
+    for _ in 0..5 {
+        eccentric_anomaly -= (eccentric_anomaly - e * eccentric_anomaly.sin() - mean_anomaly)
+            / (1.0 - e * eccentric_anomaly.cos());
+    }
+    let cos_e = eccentric_anomaly.cos();
+    let sin_e = eccentric_anomaly.sin();
+    let sqrt_1me2 = (1.0 - e * e).sqrt();
+    let r = a * (1.0 - e * cos_e);
+
+    // Perifocal coordinates: x toward periapsis, y in orbital plane.
+    let true_anomaly = (sqrt_1me2 * sin_e).atan2(cos_e - e);
+    let (pos_x, pos_y) = (r * true_anomaly.cos(), r * true_anomaly.sin());
+
+    // v = sqrt(mu*a)/r * (-sin E, sqrt(1-e^2) cos E) in perifocal coords.
+    let scale = (mu * a).sqrt() / r;
+    let (vel_x, vel_y) = (-scale * sin_e, scale * sqrt_1me2 * cos_e);
+
+    // Rotate by inclination about the x-axis (node line).
+    let (cos_i, sin_i) = (incl.cos(), incl.sin());
+    (
+        Vec3d::new(pos_x, pos_y * cos_i, pos_y * sin_i),
+        Vec3d::new(vel_x, vel_y * cos_i, vel_y * sin_i),
+    )
+}
+
+/// Semi-major axis giving period `period_s` about central mass `m`.
+fn semi_major_axis_for_period(m: f64, period_s: f64) -> f64 {
+    (G * m * period_s * period_s / (4.0 * PI * PI)).cbrt()
+}
+
+/// Orbital period for semi-major axis `a` about central mass `m`.
+/// Used by tests; kept next to `semi_major_axis_for_period` for symmetry.
+#[allow(dead_code)]
+fn period_for_semi_major_axis(m: f64, a: f64) -> f64 {
+    2.0 * PI * (a.powi(3) / (G * m)).sqrt()
+}
+
+/// Density-based mass for a spherical body of radius `r` and bulk density
+/// `rho` (kg/m^3), floored at the gravitating threshold.
+fn mass_from_radius(radius: f64, rho: f64) -> f64 {
+    (4.0 / 3.0 * PI * radius.powi(3) * rho).max(MIN_GRAVITATING_MASS)
+}
+
+fn make_body(
+    name: &str,
+    kind: Kind,
+    mass: f64,
+    radius: f64,
+    position: Vec3d,
+    velocity: Vec3d,
+) -> Body {
+    let mut body = Body::new(BodyId(0), name, kind, mass, radius);
+    body.position = position;
+    body.velocity = velocity;
+    body
+}
+
+// ---------------------------------------------------------------------------
+// Planet table: name, a (m), e, inclination (deg), radius (m), mass (kg),
+// moon count, mean-anomaly phase (rad). Composition per docs/demo-system.md:
+// rocky inner pair, gas giant, ice giant, desert world, outer cold world.
+// ---------------------------------------------------------------------------
+
+struct PlanetSpec {
+    name: &'static str,
+    a: f64,
+    e: f64,
+    incl_deg: f64,
+    radius: f64,
+    mass: f64,
+    moons: usize,
+    phase: f64,
+}
+
+const PLANETS: &[PlanetSpec] = &[
+    PlanetSpec { name: "Veyra",   a: 1.20e8, e: 0.03, incl_deg:  1.0, radius: 2.4e5, mass: 8.0e23, moons: 1, phase: 2.6 },
+    PlanetSpec { name: "Ondine",  a: 1.60e8, e: 0.05, incl_deg: -2.0, radius: 3.0e5, mass: 2.0e24, moons: 0, phase: 0.4 },
+    PlanetSpec { name: "Corvina", a: 2.10e8, e: 0.02, incl_deg:  0.5, radius: 8.0e5, mass: 5.0e25, moons: 4, phase: 4.6 },
+    PlanetSpec { name: "Thalia",  a: 2.70e8, e: 0.06, incl_deg:  2.5, radius: 6.5e5, mass: 2.0e25, moons: 2, phase: 1.7 },
+    PlanetSpec { name: "Kestrel", a: 3.30e8, e: 0.08, incl_deg: -1.5, radius: 3.5e5, mass: 6.0e24, moons: 2, phase: 5.9 },
+    PlanetSpec { name: "Sirocco", a: 4.00e8, e: 0.04, incl_deg:  3.0, radius: 4.5e5, mass: 1.2e25, moons: 3, phase: 3.1 },
+];
+
+/// The binary stars: (name, mass kg, radius m).
+const STARS: &[(&str, f64, f64)] = &[
+    ("Astraea", 1.2e29, 6.0e6),
+    ("Vesper", 3.0e28, 3.2e6),
+];
+
+const BINARY_ECCENTRICITY: f64 = 0.15;
+
+/// Ship parking-orbit distance in units of the innermost planet's radius.
+const SHIP_ORBIT_RADII: f64 = 2.5;
+
+/// Build the full pocket solar system. Deterministic (seed 42).
+pub fn build_pocket_system() -> PhysicsWorld {
+    let mut rng = Rng::new(SEED);
+    let mut world = PhysicsWorld::new();
+
+    let (star1_name, m1, r1) = STARS[0];
+    let (star2_name, m2, r2) = STARS[1];
+    let m_stars = m1 + m2;
+
+    // -- Binary stars: relative Keplerian orbit about the COM, split by
+    //    mass ratio so total momentum is exactly zero. Phase 0 = periapsis.
+    let a_bin = semi_major_axis_for_period(m_stars, BINARY_PERIOD_S);
+    let (rel_pos, rel_vel) = keplerian_to_state(G * m_stars, a_bin, BINARY_ECCENTRICITY, 0.0, 0.0);
+    world.add(make_body(
+        star1_name,
+        Kind::Star,
+        m1,
+        r1,
+        rel_pos * (-(m2 / m_stars)),
+        rel_vel * (-(m2 / m_stars)),
+    ));
+    world.add(make_body(
+        star2_name,
+        Kind::Star,
+        m2,
+        r2,
+        rel_pos * (m1 / m_stars),
+        rel_vel * (m1 / m_stars),
+    ));
+
+    // -- Planets (circumbinary, about the stellar barycentre), then moons
+    //    and the ship as Keplerian offsets about their parent planet.
+    let mut planet_states: Vec<(Vec3d, Vec3d)> = Vec::with_capacity(PLANETS.len());
+    for spec in PLANETS {
+        let (pos, vel) = keplerian_to_state(
+            G * m_stars,
+            spec.a,
+            spec.e,
+            spec.incl_deg.to_radians(),
+            spec.phase,
+        );
+        planet_states.push((pos, vel));
+        world.add(make_body(spec.name, Kind::Planet, spec.mass, spec.radius, pos, vel));
+    }
+
+    for (spec, (planet_pos, planet_vel)) in PLANETS.iter().zip(planet_states.iter()) {
+        for k in 0..spec.moons {
+            // Distance 3-8 planetary radii, prograde circular orbit.
+            let dist = spec.radius * rng.range(3.0, 8.0);
+            // Phases spaced around the orbit so moons never start stacked.
+            let phase = (k as f64) * 2.0 * PI / spec.moons as f64
+                + rng.range(-0.3, 0.3);
+            let incl = rng.range(-5.0, 5.0).to_radians();
+            let (off_pos, off_vel) = keplerian_to_state(G * spec.mass, dist, 0.0, incl, phase);
+            let radius = if spec.moons == 4 && k == 0 {
+                // Gas giant's large, tidally locked moon.
+                9.0e4
+            } else {
+                rng.range(4.0e4, 8.0e4)
+            };
+            let mass = mass_from_radius(radius, rng.range(1200.0, 2000.0));
+            world.add(make_body(
+                &format!("{} {}", spec.name, roman(k + 1)),
+                Kind::Moon,
+                mass,
+                radius,
+                *planet_pos + off_pos,
+                *planet_vel + off_vel,
+            ));
+        }
+    }
+
+    // -- Ship: parking orbit about the innermost planet.
+    {
+        let inner = &PLANETS[0];
+        let (planet_pos, planet_vel) = &planet_states[0];
+        let dist = inner.radius * SHIP_ORBIT_RADII;
+        let (off_pos, off_vel) = keplerian_to_state(G * inner.mass, dist, 0.0, 0.0, 0.9);
+        world.add(make_body(
+            "Meridian",
+            Kind::Ship,
+            1.5e9,
+            20.0,
+            *planet_pos + off_pos,
+            *planet_vel + off_vel,
+        ));
+    }
+
+    // -- Asteroid belt between the 2nd and 3rd planets.
+    for i in 0..200 {
+        let a = rng.range(1.72e8, 1.98e8);
+        let e = rng.range(0.02, 0.12);
+        let incl = rng.range(-4.0, 4.0).to_radians();
+        let phase = rng.range(0.0, 2.0 * PI);
+        let (pos, vel) = keplerian_to_state(G * m_stars, a, e, incl, phase);
+        let radius = rng.range(1.5e3, 6.0e3);
+        let mass = rng.range_log(MIN_GRAVITATING_MASS, 1.0e12);
+        world.add(make_body(
+            &format!("Asteroid {:03}", i + 1),
+            Kind::Asteroid,
+            mass,
+            radius,
+            pos,
+            vel,
+        ));
+    }
+
+    // -- Dwarf planets: 20 in a Kuiper-like belt, 5 scattered eccentric.
+    for i in 0..25 {
+        let (a, e) = if i < 20 {
+            (rng.range(2.5e8, 4.5e8), rng.range(0.0, 0.15))
+        } else {
+            (rng.range(2.5e8, 4.5e8), rng.range(0.30, 0.60))
+        };
+        let incl = rng.range(-5.0, 5.0).to_radians();
+        let phase = rng.range(0.0, 2.0 * PI);
+        let (pos, vel) = keplerian_to_state(G * m_stars, a, e, incl, phase);
+        let radius = rng.range(1.5e4, 6.0e4);
+        let mass = mass_from_radius(radius, rng.range(1200.0, 2000.0));
+        world.add(make_body(
+            &format!("Dwarf {:02}", i + 1),
+            Kind::DwarfPlanet,
+            mass,
+            radius,
+            pos,
+            vel,
+        ));
+    }
+
+    // -- Comets: perihelion inside the inner system, aphelion in the
+    //    outer belt. a and e are derived from the chosen perihelion and
+    //    aphelion distances so both bounds hold by construction.
+    for i in 0..8 {
+        let peri = rng.range(4.0e7, 9.0e7);
+        let aph = rng.range(3.6e8, 4.4e8);
+        let a = 0.5 * (peri + aph);
+        let e = (aph - peri) / (aph + peri);
+        let incl = rng.range(-8.0, 8.0).to_radians();
+        let phase = rng.range(0.0, 2.0 * PI);
+        let (pos, vel) = keplerian_to_state(G * m_stars, a, e, incl, phase);
+        let radius = rng.range(3.0e3, 1.2e4);
+        let mass = mass_from_radius(radius, rng.range(800.0, 1500.0));
+        world.add(make_body(
+            &format!("Comet {:02}", i + 1),
+            Kind::Comet,
+            mass,
+            radius,
+            pos,
+            vel,
+        ));
+    }
+
+    // -- Guard: no two bodies may start overlapping. Rotating a body's
+    //    position and velocity together about the z-axis is a phase shift
+    //    of its Keplerian orbit (same a, e, energy), so this preserves
+    //    every orbit's shape while separating it deterministically.
+    //    Planets, moons, and the ship are placed geometrically clear of
+    //    their parents and are never rotated; only free-orbiting bodies
+    //    (asteroids, dwarfs, comets) can collide with the stars at t=0.
+    deoverlap(&mut world);
+
+    // -- Recentring: subtract the centre of mass from all positions.
+    //    Velocities are already (near-)zero-momentum by construction.
+    let com = world.centre_of_mass();
+    for body in &mut world.bodies {
+        body.position -= com;
+    }
+
+    // Total momentum must be small relative to total mass x characteristic
+    // speed (the largest body speed, from the binary).
+    let total_mass: f64 = world.bodies.iter().map(|b| b.mass).sum();
+    let momentum: Vec3d = world.bodies.iter().map(|b| b.velocity * b.mass).sum();
+    let v_char = world
+        .bodies
+        .iter()
+        .map(|b| b.velocity.length())
+        .fold(0.0f64, f64::max);
+    assert!(
+        momentum.length() < 1.0e-3 * total_mass * v_char,
+        "total momentum {momentum:?} too large vs {total_mass} x {v_char}"
+    );
+
+    world
+}
+
+/// Deterministically separate any initially-overlapping pairs by rotating
+/// the smaller of the two bodies (asteroid/dwarf/comet only) about the
+/// z-axis. Bounded; returns once a full pass finds no overlaps.
+fn deoverlap(world: &mut PhysicsWorld) {
+    let rotatable = |kind: Kind| matches!(kind, Kind::Asteroid | Kind::DwarfPlanet | Kind::Comet);
+    for _ in 0..100 {
+        let mut found_overlap = false;
+        for i in 0..world.bodies.len() {
+            for j in (i + 1)..world.bodies.len() {
+                let (pi, ri, ki) = {
+                    let b = &world.bodies[i];
+                    (b.position, b.radius, b.kind)
+                };
+                let (pj, rj, kj) = {
+                    let b = &world.bodies[j];
+                    (b.position, b.radius, b.kind)
+                };
+                if pi.distance(pj) > ri + rj {
+                    continue;
+                }
+                found_overlap = true;
+                // Rotate the smaller, rotatable body by a fixed angle.
+                let target = if rotatable(kj) && (!rotatable(ki) || world.bodies[j].mass <= world.bodies[i].mass) {
+                    j
+                } else if rotatable(ki) {
+                    i
+                } else {
+                    // Neither rotatable (e.g. planet vs star): rotate the
+                    // lighter body regardless; planets keep their a/e.
+                    if world.bodies[j].mass < world.bodies[i].mass { j } else { i }
+                };
+                let angle: f64 = 0.37;
+                let (cos_a, sin_a) = (angle.cos(), angle.sin());
+                let body = &mut world.bodies[target];
+                let (x, y) = (body.position.x, body.position.y);
+                body.position.x = x * cos_a - y * sin_a;
+                body.position.y = x * sin_a + y * cos_a;
+                let (x, y) = (body.velocity.x, body.velocity.y);
+                body.velocity.x = x * cos_a - y * sin_a;
+                body.velocity.y = x * sin_a + y * cos_a;
+            }
+        }
+        if !found_overlap {
+            return;
+        }
+    }
+}
+
+/// 1-based Roman numeral for moon designations (I..IV suffice).
+fn roman(n: usize) -> &'static str {
+    match n {
+        1 => "I",
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        _ => "V",
+    }
+}
+
+/// Recommended Plummer softening for this world: 0.5 x the smallest body
+/// radius (docs/research/integrator.md §3).
+pub fn recommended_softening(world: &PhysicsWorld) -> f64 {
+    0.5 * world
+        .bodies
+        .iter()
+        .map(|b| b.radius)
+        .fold(f64::INFINITY, f64::min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn count(world: &PhysicsWorld, kind: Kind) -> usize {
+        world.bodies.iter().filter(|b| b.kind == kind).count()
+    }
+
+    /// Semi-major axis recovered from a body's (r, v) about the stellar
+    /// barycentre via vis-viva: 1/a = 2/r - v^2/(G*M).
+    fn semi_major_axis_from_state(body: &Body, central_mass: f64) -> f64 {
+        let r = body.position.length();
+        let v2 = body.velocity.length_squared();
+        1.0 / (2.0 / r - v2 / (G * central_mass))
+    }
+
+    #[test]
+    fn composition_counts() {
+        let world = build_pocket_system();
+        assert_eq!(count(&world, Kind::Star), 2, "stars");
+        assert_eq!(count(&world, Kind::Planet), 6, "planets");
+        assert_eq!(count(&world, Kind::DwarfPlanet), 25, "dwarf planets");
+        assert_eq!(count(&world, Kind::Comet), 8, "comets");
+        assert_eq!(count(&world, Kind::Ship), 1, "ship");
+        // Moons: gas giant 4, ice giant 2, rocky 1, desert 2, outer cold 3.
+        assert_eq!(count(&world, Kind::Moon), 12, "moons");
+        // ~200 gravitating asteroids.
+        assert_eq!(count(&world, Kind::Asteroid), 200, "asteroids");
+        let gravitating: usize = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind != Kind::Other)
+            .count();
+        assert!(
+            (240..=270).contains(&gravitating),
+            "total gravitating bodies {gravitating} out of expected range"
+        );
+        // Deterministic: rebuilding gives identical state.
+        let again = build_pocket_system();
+        assert_eq!(world.bodies.len(), again.bodies.len());
+        for (a, b) in world.bodies.iter().zip(again.bodies.iter()) {
+            assert_eq!(a.position, b.position, "{} not deterministic", a.name);
+            assert_eq!(a.velocity, b.velocity, "{} not deterministic", a.name);
+        }
+    }
+
+    #[test]
+    fn names_are_unique_and_planets_match_table() {
+        let world = build_pocket_system();
+        let mut seen = std::collections::HashSet::new();
+        for body in &world.bodies {
+            assert!(seen.insert(body.name.clone()), "duplicate name {}", body.name);
+        }
+        let planets: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Planet)
+            .collect();
+        assert_eq!(planets.len(), PLANETS.len());
+        for (body, spec) in planets.iter().zip(PLANETS.iter()) {
+            assert_eq!(body.name, spec.name);
+            assert_eq!(body.radius, spec.radius);
+            assert_eq!(body.mass, spec.mass);
+        }
+    }
+
+    #[test]
+    fn centre_of_mass_at_origin() {
+        let world = build_pocket_system();
+        let com = world.centre_of_mass();
+        assert!(
+            com.length() < 1.0,
+            "COM {com:?} is {:.3e} m from origin",
+            com.length()
+        );
+    }
+
+    #[test]
+    fn total_momentum_small() {
+        let world = build_pocket_system();
+        let total_mass: f64 = world.bodies.iter().map(|b| b.mass).sum();
+        let momentum: Vec3d = world.bodies.iter().map(|b| b.velocity * b.mass).sum();
+        let v_char = world
+            .bodies
+            .iter()
+            .map(|b| b.velocity.length())
+            .fold(0.0f64, f64::max);
+        assert!(
+            momentum.length() < 1.0e-3 * total_mass * v_char,
+            "|p| = {:.3e} vs bound {:.3e}",
+            momentum.length(),
+            1.0e-3 * total_mass * v_char
+        );
+    }
+
+    #[test]
+    fn binary_period_within_ten_percent_of_two_hours() {
+        let world = build_pocket_system();
+        let stars: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Star)
+            .collect();
+        assert_eq!(stars.len(), 2);
+        let m_total = stars[0].mass + stars[1].mass;
+        let rel_pos = stars[1].position - stars[0].position;
+        let rel_vel = stars[1].velocity - stars[0].velocity;
+        let r = rel_pos.length();
+        // 1/a = 2/r - v^2/(G*M) for the relative two-body orbit.
+        let a = 1.0 / (2.0 / r - rel_vel.length_squared() / (G * m_total));
+        let period = period_for_semi_major_axis(m_total, a);
+        assert!(
+            (period - BINARY_PERIOD_S).abs() / BINARY_PERIOD_S < 0.10,
+            "binary period {period:.1} s vs target {BINARY_PERIOD_S:.1} s"
+        );
+        // Stars start near periapsis: separation ~ a(1-e).
+        assert!(
+            (r - a * (1.0 - BINARY_ECCENTRICITY)).abs() < 1.0e-6 * a,
+            "initial separation {r} vs periapsis {}",
+            a * (1.0 - BINARY_ECCENTRICITY)
+        );
+    }
+
+    #[test]
+    fn every_body_above_gravitating_threshold() {
+        let world = build_pocket_system();
+        for body in &world.bodies {
+            assert!(
+                body.mass >= MIN_GRAVITATING_MASS,
+                "{} mass {:.3e} < 1e9 kg",
+                body.name,
+                body.mass
+            );
+        }
+    }
+
+    #[test]
+    fn no_initial_overlaps() {
+        let world = build_pocket_system();
+        for i in 0..world.bodies.len() {
+            for j in (i + 1)..world.bodies.len() {
+                let d = world.bodies[i].position.distance(world.bodies[j].position);
+                assert!(
+                    d > world.bodies[i].radius + world.bodies[j].radius,
+                    "{} and {} overlap: distance {d:.1} <= radii sum {:.1}",
+                    world.bodies[i].name,
+                    world.bodies[j].name,
+                    world.bodies[i].radius + world.bodies[j].radius
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn planet_speed_matches_vis_viva() {
+        let world = build_pocket_system();
+        let stars: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Star)
+            .collect();
+        let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
+        // Check every planet against its design semi-major axis (not the
+        // energy-recovered one, which would make the check tautological).
+        let planets: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Planet)
+            .collect();
+        for (body, spec) in planets.iter().zip(PLANETS.iter()) {
+            let r = body.position.length();
+            let expected = (G * m_stars * (2.0 / r - 1.0 / spec.a)).sqrt();
+            let actual = body.velocity.length();
+            assert!(
+                (actual - expected).abs() / expected < 0.05,
+                "{}: speed {actual:.1} vs vis-viva {expected:.1} m/s",
+                body.name
+            );
+        }
+    }
+
+    #[test]
+    fn planet_orbits_within_spec() {
+        let world = build_pocket_system();
+        let stars: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Star)
+            .collect();
+        let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
+        for (body, spec) in world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Planet)
+            .zip(PLANETS.iter())
+        {
+            assert!(
+                (1.2e8..=4.0e8).contains(&spec.a),
+                "{} semi-major axis {} outside spec range",
+                spec.name,
+                spec.a
+            );
+            assert!(spec.e <= 0.08, "{} e = {}", spec.name, spec.e);
+            assert!(
+                spec.incl_deg.abs() <= 3.0,
+                "{} inclination {} deg",
+                spec.name,
+                spec.incl_deg
+            );
+            assert!(
+                (2.0e5..=8.0e5).contains(&spec.radius),
+                "{} radius {} outside spec range",
+                spec.name,
+                spec.radius
+            );
+            assert!(
+                (1.0e23..=5.0e25).contains(&spec.mass),
+                "{} mass {} outside spec range",
+                spec.name,
+                spec.mass
+            );
+            // Recovered a (about the barycentre, pre-recentre offset is
+            // negligible against 1.2e8 m) must match the design value.
+            let recovered = semi_major_axis_from_state(body, m_stars);
+            assert!(
+                (recovered - spec.a).abs() / spec.a < 0.02,
+                "{}: recovered a {recovered:.3e} vs design {:.3e}",
+                spec.name,
+                spec.a
+            );
+        }
+    }
+
+    #[test]
+    fn moons_are_parent_offsets_within_3_to_8_radii() {
+        let world = build_pocket_system();
+        // Group moons by parent prefix.
+        let mut by_parent: HashMap<&str, Vec<&Body>> = HashMap::new();
+        for body in world.bodies.iter().filter(|b| b.kind == Kind::Moon) {
+            let parent = body.name.split(' ').next().unwrap();
+            by_parent.entry(parent).or_default().push(body);
+        }
+        let mut total = 0;
+        for spec in PLANETS {
+            let moons = by_parent.get(spec.name).map(Vec::len).unwrap_or(0);
+            assert_eq!(moons, spec.moons, "{} moon count", spec.name);
+            total += moons;
+            let planet = world
+                .bodies
+                .iter()
+                .find(|b| b.kind == Kind::Planet && b.name == spec.name)
+                .unwrap();
+            for moon in by_parent.get(spec.name).map(Vec::as_slice).unwrap_or(&[]) {
+                let d = moon.position.distance(planet.position);
+                assert!(
+                    d >= 3.0 * spec.radius && d <= 8.0 * spec.radius,
+                    "{} distance to {} is {:.3e}, outside 3-8 radii ({:.3e})",
+                    moon.name,
+                    spec.name,
+                    d,
+                    spec.radius
+                );
+            }
+        }
+        assert_eq!(total, 12, "total moon count");
+    }
+
+    #[test]
+    fn dwarfs_and_comets_within_spec() {
+        let world = build_pocket_system();
+        for body in world.bodies.iter().filter(|b| b.kind == Kind::DwarfPlanet) {
+            assert!(
+                (1.5e4..=6.0e4).contains(&body.radius),
+                "{} radius {} outside spec range",
+                body.name,
+                body.radius
+            );
+            // Belt a is 2.5e8..4.5e8 by construction; check via energy.
+            let stars: Vec<&Body> = world
+                .bodies
+                .iter()
+                .filter(|b| b.kind == Kind::Star)
+                .collect();
+            let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
+            let a = semi_major_axis_from_state(body, m_stars);
+            assert!(
+                (2.5e8..=4.5e8).contains(&a),
+                "{} semi-major axis {a:.3e} outside belt",
+                body.name
+            );
+        }
+        for body in world.bodies.iter().filter(|b| b.kind == Kind::Comet) {
+            let stars: Vec<&Body> = world
+                .bodies
+                .iter()
+                .filter(|b| b.kind == Kind::Star)
+                .collect();
+            let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
+            let r = body.position.length();
+            let a = semi_major_axis_from_state(body, m_stars);
+            // Eccentricity from energy/angular momentum: e^2 = 1 + 2 E h^2/(mu^2).
+            let h = body.position.cross(body.velocity).length();
+            let energy = 0.5 * body.velocity.length_squared() - G * m_stars / r;
+            let e2 = 1.0 + 2.0 * energy * h * h / (G * m_stars).powi(2);
+            let e = e2.max(0.0).sqrt();
+            assert!(e > 0.6, "{} eccentricity {e:.3} not highly eccentric", body.name);
+            let peri = a * (1.0 - e);
+            let aph = a * (1.0 + e);
+            assert!(
+                peri < 1.2e8,
+                "{} perihelion {peri:.3e} not inside inner system",
+                body.name
+            );
+            assert!(
+                (3.6e8..=4.4e8).contains(&aph),
+                "{} aphelion {aph:.3e} outside outer belt",
+                body.name
+            );
+        }
+    }
+
+    #[test]
+    fn asteroids_in_belt_between_planets() {
+        let world = build_pocket_system();
+        let stars: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Star)
+            .collect();
+        let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
+        for body in world.bodies.iter().filter(|b| b.kind == Kind::Asteroid) {
+            let a = semi_major_axis_from_state(body, m_stars);
+            assert!(
+                (1.72e8..=1.98e8).contains(&a),
+                "{} semi-major axis {a:.3e} outside belt",
+                body.name
+            );
+            assert!(
+                body.mass >= MIN_GRAVITATING_MASS,
+                "{} mass {:.3e} < 1e9 kg",
+                body.name,
+                body.mass
+            );
+        }
+    }
+
+    #[test]
+    fn ship_in_parking_orbit_about_innermost_planet() {
+        let world = build_pocket_system();
+        let ship = world
+            .bodies
+            .iter()
+            .find(|b| b.kind == Kind::Ship)
+            .expect("ship present");
+        let inner = world
+            .bodies
+            .iter()
+            .find(|b| b.kind == Kind::Planet && b.name == PLANETS[0].name)
+            .unwrap();
+        let d = ship.position.distance(inner.position);
+        assert!(
+            (d - SHIP_ORBIT_RADII * inner.radius).abs() < 1.0,
+            "ship distance {d} vs parking orbit {}",
+            SHIP_ORBIT_RADII * inner.radius
+        );
+        // Relative speed matches circular orbit about the planet.
+        let rel_v = (ship.velocity - inner.velocity).length();
+        let expected = (G * inner.mass / d).sqrt();
+        assert!(
+            (rel_v - expected).abs() / expected < 0.01,
+            "ship relative speed {rel_v:.1} vs circular {expected:.1} m/s"
+        );
+    }
+
+    #[test]
+    fn recommended_softening_is_half_min_radius() {
+        let world = build_pocket_system();
+        let min_radius = world.bodies.iter().map(|b| b.radius).fold(f64::INFINITY, f64::min);
+        assert_eq!(recommended_softening(&world), 0.5 * min_radius);
+        assert_eq!(min_radius, 20.0, "ship should be the smallest body");
+    }
+
+    #[test]
+    fn keplerian_helper_circular_and_elliptical() {
+        // Circular: r == a, v^2 == mu/a, constant radius at any phase.
+        let mu = G * 1.5e29;
+        for phase in [0.0, 1.0, 2.5, 5.0] {
+            let (pos, vel) = keplerian_to_state(mu, 2.0e8, 0.0, 0.0, phase);
+            assert!((pos.length() - 2.0e8).abs() < 1.0, "r {phase}");
+            assert!(
+                (vel.length_squared() - mu / 2.0e8).abs() / (mu / 2.0e8) < 1e-12,
+                "v^2 {phase}"
+            );
+        }
+        // Inclined circular: z stays within a*sin(i).
+        let (pos, _) = keplerian_to_state(mu, 2.0e8, 0.0, 0.1, 1.3);
+        assert!(pos.z.abs() <= 2.0e8 * 0.1 + 1.0, "z {}", pos.z);
+        // Eccentric: periapsis/apoapsis distances and vis-viva at both.
+        let (peri_pos, peri_vel) = keplerian_to_state(mu, 3.0e8, 0.5, 0.0, 0.0);
+        assert!((peri_pos.length() - 1.5e8).abs() < 1.0, "periapsis r");
+        let (apo_pos, apo_vel) = keplerian_to_state(mu, 3.0e8, 0.5, 0.0, PI);
+        assert!((apo_pos.length() - 4.5e8).abs() < 1.0, "apoapsis r");
+        for (pos, vel) in [(peri_pos, peri_vel), (apo_pos, apo_vel)] {
+            let expected = (mu * (2.0 / pos.length() - 1.0 / 3.0e8)).sqrt();
+            assert!(
+                (vel.length() - expected).abs() / expected < 1e-9,
+                "vis-viva at r={}",
+                pos.length()
+            );
+        }
+    }
+}

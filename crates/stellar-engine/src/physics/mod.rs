@@ -10,7 +10,7 @@ mod integrator;
 mod world;
 
 pub use body::{Body, BodyId, Kind};
-pub use force::compute_accelerations;
+pub use force::{compute_accelerations, potential_energy};
 pub use integrator::{AccelCache, Integrator, StepConfig, step_yoshida4, step_yoshida4_cached};
 pub use world::PhysicsWorld;
 

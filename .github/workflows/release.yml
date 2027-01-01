@@ -7,6 +7,16 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Manual re-run (e.g. when a tag was pushed before any branch existed,
+  # so the push event did not trigger). Dispatch from the release branch;
+  # the workflow builds that ref and publishes the matching vX.Y.Z release
+  # from the tag name embedded in the branch name (release/v0.1.0).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -91,5 +101,6 @@ jobs:
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: artifacts/*.tar.gz
           generate_release_notes: true

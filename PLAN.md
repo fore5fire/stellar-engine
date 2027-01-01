@@ -73,10 +73,22 @@ to be stable for > 2 h, just visually interesting for a while.
 ## Milestones
 
 - [x] M0 Bootstrap: repo, workspace skeleton, build discipline, CI, docs.
-- [ ] M1 Physics kernel: integrator + tests + collision broad/narrow phase.
-- [ ] M2 Rendering: starfield, stars, planets, ship, camera, lighting.
-- [ ] M3 Demo: system definition, spawning, ship flight, HUD, screenshots.
+- [x] M1 Physics kernel: Yoshida-4 (3 force evals/step, cached) + swept-sphere CCD; 58 tests green.
+- [x] M2 Rendering: starfield, bodies, ship, chase camera, multi-star lighting + bloom/ACES. First screenshot captured.
+- [~] M3 Demo: system definition, spawning, ship flight, HUD, screenshots — pending advisor vision verdict, collision response wiring, 2 h stability soak test.
 - [ ] M4 Polish: performance, LOD, release v0.1.0 (all platforms).
+
+## Deferrals (v0.1 out of scope, per advisor review #1)
+
+Relativistic kinematics (no cap/drag now; 1PN later), ship rotational
+rigid-body model (kinematic attitude now), ray tracing/Solari (raster
+fallback now, feature-gated later), 3-crate split (2 crates now, ADR-0001
+Proposed), GPU force kernel (CPU f64 authoritative; GPU for rendering),
+LOD, docking/combat/EVA/mining/quests/AI/economy/online — all post-v0.1.
+Ship drive: torch drive 3000 m/s² (advisor §4.7: ~10-min crossing needs
+~10³ m/s² at pocket distances; documented as demo drive, not realism).
+Stars are 0.01 M☉ at 1/100 solar radius — deliberately compact, not
+density-preserved (advisor §4.7).
 
 ## Status
 
@@ -87,3 +99,6 @@ to be stable for > 2 h, just visually interesting for a while.
 | 2027-01-01 | Integrator brief landed: Yoshida-4 verified (matches impl coefficients). Collision brief landed: q-form TOI + ship-centric hash broad phase. | glimmer subagents |
 | 2027-01-01 | API key caps at 4 parallel requests (observed 429s); run ≤3 concurrent agents. | orchestrator |
 | 2027-01-01 | CI + release workflows, web shell, README, demo-system spec drafted. | orchestrator |
+| 2027-01-01 | Deepseek advisor review #1 + ADRs 0001-0004 landed. M0 reopened: demo did not compile/render; several findings (integrator thrust, CI) already fixed by workers — see verification pass. | deepseek advisor |
+| 2027-01-01 | Rendering core done (FrameOrigin, BodyRender/Starfield/Lighting plugins, 43 engine tests). Pocket system builder done. Demo rewritten with flight/warp/HUD; first screenshot captured (docs/screenshot-1.png) and sent to advisor for vision check. | glimmer subagents |
+| 2027-01-01 | **Concurrency cap: ≤3 agents** (shared API key max_parallel_requests=4, classifier shares the key). | orchestrator |

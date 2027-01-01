@@ -17,7 +17,8 @@ use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Capturing, Screenshot, save_to_disk};
 use bevy::window::{CursorGrabMode, CursorOptions, WindowResolution};
-use stellar_engine::physics::{Kind, StepConfig, Vec3d};
+use stellar_engine::physics::collision::earliest_impact;
+use stellar_engine::physics::{BodyId, Kind, StepConfig, Vec3d};
 use stellar_engine::render::{
     BodyRenderPlugin, FrameOrigin, LightingPlugin, PhysicsState, StarfieldPlugin,
     body_render::sync_body_transforms,
@@ -46,13 +47,17 @@ struct SimConfig {
 struct ShipControl {
     /// Kinematic ship attitude (visual + thrust direction).
     orientation: Quat,
-    /// Barycentric state at spawn, for impact respawn (wired in M3).
-    #[allow(dead_code)]
+    /// Barycentric state at spawn, restored on impact respawn.
     spawn_position: Vec3d,
-    #[allow(dead_code)]
     spawn_velocity: Vec3d,
     mouse_captured: bool,
     show_hud: bool,
+    /// Transient HUD message (e.g. an impact respawn notice), shown in
+    /// `update_hud` while `message_time > 0`.
+    message: String,
+    /// Seconds of real time remaining before `message` stops displaying.
+    /// Decremented by `update_hud`.
+    message_time: f32,
 }
 
 #[derive(Resource, Default)]
@@ -83,6 +88,12 @@ fn main() {
             primary_window: Some(Window {
                 title: "Stellar — Pocket System".into(),
                 resolution: WindowResolution::new(1280, 720),
+                // Explicit: resizable, at the compositor's default
+                // position (no `position` override). The portrait
+                // 1092x1404 capture despite this 1280x720 request is
+                // treated as a compositor artifact; re-verified on
+                // re-shoot.
+                resizable: true,
                 ..default()
             }),
             ..default()
@@ -103,6 +114,8 @@ fn main() {
             spawn_velocity,
             mouse_captured: false,
             show_hud: true,
+            message: String::new(),
+            message_time: 0.0,
         })
         .insert_resource(ScreenshotRequest {
             path: screenshot_path,
@@ -205,21 +218,35 @@ fn handle_input(
 
 /// Fixed-step physics with time warp. Ship thrust is set as
 /// `external_accel` for each substep (the integrator consumes it).
+/// After each substep, the (now current) state is used as the start of
+/// the next substep for a swept ship-impact check; see
+/// [`respawn_on_impact`] for the response policy.
 fn step_physics(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mut state: ResMut<PhysicsState>,
     mut config: ResMut<SimConfig>,
-    control: Res<ShipControl>,
+    mut control: ResMut<ShipControl>,
 ) {
     if config.paused {
         return;
     }
+    // Resolve the ship once per frame: `BodyId` is stable across substeps,
+    // so the per-substep collision check needs no `Kind::Ship` scan.
+    let ship_id = state
+        .world
+        .bodies
+        .iter()
+        .find(|b| b.kind == Kind::Ship)
+        .map(|b| b.id);
     config.accumulator += time.delta_secs() as f64 * config.warp;
     let mut steps = 0;
     while config.accumulator >= SUBSTEP && steps < MAX_SUBSTEPS_PER_FRAME {
         apply_thrust(&mut state, &keys, &control);
         state.world.step(SUBSTEP, &config.step);
+        if let Some(ship_id) = ship_id {
+            respawn_on_impact(&mut state, ship_id, &mut control);
+        }
         config.accumulator -= SUBSTEP;
         steps += 1;
     }
@@ -227,6 +254,50 @@ fn step_physics(
         // Drop the backlog rather than spiral; warp is effectively clamped.
         config.accumulator = 0.0;
     }
+}
+
+/// Swept ship-impact check and response, called after each substep.
+///
+/// The post-step state is treated as the substep-start state for the
+/// *next* substep, so `earliest_impact` predicts the constant-velocity
+/// chord over `[now, now + SUBSTEP]` and the ship respawns before it can
+/// actually reach the body. This is deliberately conservative: it may
+/// fire up to one substep early (and `earliest_impact` ignores gravity
+/// during the predicted chord), but it cannot tunnel at any speed — the
+/// speed-invariance comes from the swept quadratic, not from `SUBSTEP`.
+///
+/// Limitation (v0.1): the integrator is *not* re-simulated to the time
+/// of impact. The full advance-to-TOI loop from `docs/research/collision.md`
+/// §4.2 (chord-interpolate all bodies to `t*`, fire the event, re-query
+/// the remainder of the substep) is future work; at pocket speeds a
+/// one-substep-early respawn is good enough.
+///
+/// Response policy (v0.1): respawn, not destroy. The ship is restored
+/// to `ShipControl::spawn_position` / `spawn_velocity`, a HUD message is
+/// shown, and the impact is logged. No score/lives state exists yet.
+fn respawn_on_impact(state: &mut PhysicsState, ship_id: BodyId, control: &mut ShipControl) {
+    let Some(event) = earliest_impact(&state.world, ship_id, SUBSTEP) else {
+        return;
+    };
+    let target_name = state
+        .world
+        .get(event.body)
+        .map(|b| b.name.clone())
+        .unwrap_or_else(|| format!("BodyId({})", event.body.0));
+    info!(
+        "ship impact with {target_name} (BodyId({})) at TOI {:.3} s, relative speed {:.0} m/s — respawning ship",
+        event.body.0, event.toi_s, event.relative_speed
+    );
+    if let Some(ship) = state.world.get_mut(ship_id) {
+        ship.position = control.spawn_position;
+        ship.velocity = control.spawn_velocity;
+        ship.external_accel = Vec3d::ZERO;
+    }
+    control.message = format!(
+        "Impact with {target_name} at {:.0} m/s - respawned",
+        event.relative_speed
+    );
+    control.message_time = 5.0;
 }
 
 /// Thrust along the ship's attitude axes: W/S forward, A/D strafe, R/F up.
@@ -293,20 +364,29 @@ fn update_camera(
         return;
     };
     let ship_local = origin.to_local(ship.position);
-    // Chase camera: 40 m behind (ship forward is +Z) and 12 m above
-    // the ship (ship radius 20 m).
+    // Chase camera: 90 m behind (ship forward is +Z), 25 m above and
+    // 10 m to the right (over-the-shoulder). The ship's visual is
+    // radius*0.6 = 12 m, so 90 m back frames it at ~7 visual radii
+    // instead of filling the frame with a 40 m flat face.
     let forward = control.orientation * Vec3::Z;
     let up = control.orientation * Vec3::Y;
-    camera.translation = ship_local - forward * 40.0 + up * 12.0;
+    let right = control.orientation * Vec3::X;
+    camera.translation = ship_local - forward * 90.0 + up * 25.0 + right * 10.0;
     camera.look_at(ship_local, up);
 }
 
 fn update_hud(
+    time: Res<Time>,
     state: Res<PhysicsState>,
     config: Res<SimConfig>,
-    control: Res<ShipControl>,
+    mut control: ResMut<ShipControl>,
     mut text: Single<&mut Text>,
 ) {
+    // Transient messages (e.g. impact respawns) expire on real time,
+    // even while the HUD itself is hidden.
+    if control.message_time > 0.0 {
+        control.message_time -= time.delta_secs();
+    }
     if !control.show_hud {
         text.0 = String::new();
         return;
@@ -315,18 +395,39 @@ fn update_hud(
         text.0 = String::new();
         return;
     };
-    let speed = ship.velocity.length();
+    // Ship speed relative to the nearest other body (the parking-orbit
+    // planet at spawn), not the barycentric speed: the latter is mostly
+    // the planet's orbital velocity about the binary and reads as
+    // ~280 km/s for a ship that is barely moving locally.
+    let (nearest_name, rel_speed) = state
+        .world
+        .bodies
+        .iter()
+        .filter(|b| b.kind != Kind::Ship)
+        .min_by(|a, b| {
+            let da = (a.position - ship.position).length_squared();
+            let db = (b.position - ship.position).length_squared();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|nearest| (nearest.name.clone(), (ship.velocity - nearest.velocity).length()))
+        .unwrap_or_else(|| ("none".into(), ship.velocity.length()));
+    let barycentric_speed = ship.velocity.length();
     text.0 = format!(
-        "Stellar pocket system — bodies: {}  warp: {}x  {}\n\
-         Ship speed: {:.0} m/s  ({:.4} c)  sim t: {:.0} s\n\
+        "Stellar pocket system - bodies: {}  warp: {}x  {}\n\
+         speed rel. to {}: {:.0} m/s (barycentric {:.0} m/s, {:.4} c)  sim t: {:.0} s\n\
          Click: capture mouse   W/S/A/D/R/F: thrust   Shift: boost   1-4: warp   P: pause",
         state.world.bodies.len(),
         config.warp,
         if config.paused { "PAUSED" } else { "" },
-        speed,
-        speed / stellar_engine::physics::C,
+        nearest_name,
+        rel_speed,
+        barycentric_speed,
+        barycentric_speed / stellar_engine::physics::C,
         state.world.sim_time_s,
     );
+    if control.message_time > 0.0 {
+        text.0.push_str(&format!("\n{}", control.message));
+    }
 }
 
 fn handle_screenshot(

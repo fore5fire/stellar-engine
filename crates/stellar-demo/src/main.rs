@@ -402,12 +402,12 @@ fn attach_ship_model(
         parent.spawn((
             PointLight {
                 color: Color::srgb(1.0, 0.9, 0.78),
-                intensity: 10_000_000.0,
+                intensity: 60_000_000.0,
                 range: 200.0,
                 shadow_maps_enabled: false,
                 ..default()
             },
-            Transform::from_xyz(-1.5, -1.0, -3.0),
+            Transform::from_xyz(-1.0, -0.7, -2.0),
         ));
     });
     commands

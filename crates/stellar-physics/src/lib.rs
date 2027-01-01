@@ -13,6 +13,8 @@ pub mod collision;
 pub mod contact;
 mod force;
 mod integrator;
+pub mod pn;
+pub mod roche;
 mod world;
 
 pub use attachment::{
@@ -28,6 +30,10 @@ pub use contact::{
 };
 pub use force::{compute_accelerations, potential_energy};
 pub use integrator::{AccelCache, Integrator, StepConfig, step_yoshida4, step_yoshida4_cached};
+pub use pn::compute_pn_accelerations;
+pub use roche::{
+    ROCHE_FLUID_COEFFICIENT, ROCHE_RIGID_COEFFICIENT, hill_radius, is_inside_roche, roche_limit,
+};
 pub use world::PhysicsWorld;
 
 /// Double-precision 3-vector (SI). A thin alias over glam's `DVec3` so the

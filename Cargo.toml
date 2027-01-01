@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/stellar-physics", "crates/stellar-engine", "crates/stellar-demo", "crates/stellar-scripting", "crates/stellar-server"]
+members = ["crates/stellar-physics", "crates/stellar-engine", "crates/stellar-demo", "crates/stellar-scripting", "crates/stellar-server", "crates/stellar-net"]
 
 [workspace.package]
 edition = "2024"
@@ -9,7 +9,7 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 bevy = { version = "0.20.1", default-features = false, features = [
-    "3d", "ui", "default_font", "png", "keyboard", "mouse", "x11", "wayland",
+    "3d", "ui", "audio", "default_font", "png", "keyboard", "mouse", "x11", "wayland",
     "webgl2",
 ] }
 glam = { version = "0.34", features = ["serde"] }

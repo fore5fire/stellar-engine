@@ -49,9 +49,7 @@
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
-use stellar_physics::{
-    Body, BodyId, G, Kind, PhysicsWorld, StepConfig, Vec3d, potential_energy,
-};
+use stellar_physics::{Body, BodyId, G, Kind, PhysicsWorld, StepConfig, Vec3d, potential_energy};
 
 /// Default fixed substep, seconds. Matches the demo's `SUBSTEP`
 /// (`crates/stellar-demo/src/main.rs`). `tick` still takes `dt`
@@ -383,12 +381,7 @@ impl Rng {
 /// circular inclination fixed to the xy-plane) to a Cartesian state
 /// in an inertial frame whose node line is the x-axis. Newton-solved
 /// eccentric anomaly, 5 passes, starting from the mean anomaly.
-fn keplerian_to_state(
-    mu: f64,
-    a: f64,
-    e: f64,
-    mean_anomaly: f64,
-) -> (Vec3d, Vec3d) {
+fn keplerian_to_state(mu: f64, a: f64, e: f64, mean_anomaly: f64) -> (Vec3d, Vec3d) {
     let mut eccentric_anomaly = mean_anomaly;
     for _ in 0..5 {
         eccentric_anomaly -= (eccentric_anomaly - e * eccentric_anomaly.sin() - mean_anomaly)
@@ -402,10 +395,7 @@ fn keplerian_to_state(
     let (pos_x, pos_y) = (r * true_anomaly.cos(), r * true_anomaly.sin());
     let scale = (mu * a).sqrt() / r;
     let (vel_x, vel_y) = (-scale * sin_e, scale * sqrt_1me2 * cos_e);
-    (
-        Vec3d::new(pos_x, pos_y, 0.0),
-        Vec3d::new(vel_x, vel_y, 0.0),
-    )
+    (Vec3d::new(pos_x, pos_y, 0.0), Vec3d::new(vel_x, vel_y, 0.0))
 }
 
 fn semi_major_axis_for_period(m: f64, period_s: f64) -> f64 {
@@ -436,8 +426,7 @@ pub fn build_pocket_world(seed: u64) -> PhysicsWorld {
     // Binary stars: relative Keplerian orbit about the COM, split by
     // mass ratio so total momentum is zero. Phase 0 = periapsis.
     let a_bin = semi_major_axis_for_period(m_total, BINARY_PERIOD_S);
-    let (rel_pos, rel_vel) =
-        keplerian_to_state(G * m_total, a_bin, BINARY_ECCENTRICITY, 0.0);
+    let (rel_pos, rel_vel) = keplerian_to_state(G * m_total, a_bin, BINARY_ECCENTRICITY, 0.0);
     for (i, (mass, radius)) in STAR_MASSES.iter().enumerate() {
         let fraction = if i == 0 {
             -(STAR_MASSES[1].0 / m_total)
@@ -645,10 +634,13 @@ mod tests {
         let mut thrusting = Server::new(42);
         let ship = thrusting.ship_id().unwrap();
         let before = thrusting.world().get(ship).unwrap().velocity;
-        thrusting.tick(1.0, &[ShipInput {
-            body_id: ship,
-            thrust: Vec3d::new(100.0, 0.0, 0.0),
-        }]);
+        thrusting.tick(
+            1.0,
+            &[ShipInput {
+                body_id: ship,
+                thrust: Vec3d::new(100.0, 0.0, 0.0),
+            }],
+        );
         let after = thrusting.world().get(ship).unwrap().velocity;
         assert!(
             (after.x - before.x).abs() > 90.0,
@@ -681,13 +673,28 @@ mod tests {
         server.tick(
             1.0,
             &[
-                ShipInput { body_id: BodyId(999_999), thrust: Vec3d::new(100.0, 0.0, 0.0) },
-                ShipInput { body_id: planet, thrust: Vec3d::new(100.0, 0.0, 0.0) },
-                ShipInput { body_id: ship, thrust: Vec3d::new(f64::NAN, 0.0, 0.0) },
+                ShipInput {
+                    body_id: BodyId(999_999),
+                    thrust: Vec3d::new(100.0, 0.0, 0.0),
+                },
+                ShipInput {
+                    body_id: planet,
+                    thrust: Vec3d::new(100.0, 0.0, 0.0),
+                },
+                ShipInput {
+                    body_id: ship,
+                    thrust: Vec3d::new(f64::NAN, 0.0, 0.0),
+                },
                 // Over the limit, and a second entry for the same
                 // ship: last wins, clamped to the limit.
-                ShipInput { body_id: ship, thrust: Vec3d::new(1.0e9, 0.0, 0.0) },
-                ShipInput { body_id: ship, thrust: Vec3d::new(0.0, 0.0, 2.0 * DEFAULT_MAX_THRUST_ACCEL) },
+                ShipInput {
+                    body_id: ship,
+                    thrust: Vec3d::new(1.0e9, 0.0, 0.0),
+                },
+                ShipInput {
+                    body_id: ship,
+                    thrust: Vec3d::new(0.0, 0.0, 2.0 * DEFAULT_MAX_THRUST_ACCEL),
+                },
             ],
         );
         let recorded = &server.input_log()[0].inputs;
@@ -711,8 +718,7 @@ mod tests {
             server.tick(DEFAULT_DT, &inputs);
         }
         let json = server.snapshot_json().expect("serialize world");
-        let restored: PhysicsWorld =
-            serde_json::from_str(&json).expect("deserialize snapshot");
+        let restored: PhysicsWorld = serde_json::from_str(&json).expect("deserialize snapshot");
         assert_worlds_bitwise_equal(server.world(), &restored);
         assert!(server.total_energy().is_finite());
     }

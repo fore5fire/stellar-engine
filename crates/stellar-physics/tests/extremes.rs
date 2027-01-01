@@ -463,6 +463,7 @@ fn curved_gravity_chord_toi_within_sagitta_bound() {
     let cfg = StepConfig {
         integrator: Integrator::Yoshida4,
         softening: EPS,
+        pn: false,
     };
     let mut world = PhysicsWorld::new();
     let ship = world.add(make_body(0, Kind::Ship, 1.0, R_SHIP, ship_pos, ship_vel));
@@ -566,6 +567,7 @@ fn eccentric_orbit_e09_energy_bounded_50_periods() {
     let cfg = StepConfig {
         integrator: Integrator::Yoshida4,
         softening: 0.0,
+        pn: false,
     };
     let dt = period / 1000.0;
     let e0 = total_energy(&bodies, 0.0);
@@ -662,6 +664,7 @@ fn close_encounter_periapsis_2x_softening_no_nan_momentum_conserved() {
     let cfg = StepConfig {
         integrator: Integrator::Yoshida4,
         softening: EPS,
+        pn: false,
     };
     // Total momentum is exactly zero by COM construction; measure the
     // leak against the gross momentum scale sum(|p_i|) instead.

@@ -640,6 +640,7 @@ mod tests {
         StepConfig {
             integrator: crate::Integrator::Yoshida4,
             softening: 1.0,
+            pn: false,
         }
     }
 

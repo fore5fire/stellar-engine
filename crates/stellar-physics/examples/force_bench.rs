@@ -11,8 +11,8 @@
 //!   CARGO_TARGET_DIR=/tmp/stellar-target cargo run --example force_bench -p stellar-physics --release
 //!
 //! GPU-force triggers marked from docs/research/gpu-forces.md §5
-//! (any one, measured): pair-evaluation rate > 2e8/s, force time
-//! > 25% of the frame budget, or N >= 5000. The frame-budget check
+//! (any one, measured): pair-evaluation rate above 2e8/s, force time
+//! above 25% of the frame budget, or N >= 5000. The frame-budget check
 //! below uses a 60 Hz budget (16.67 ms) at warp 1 (one step/frame);
 //! at warp W the force cost per frame is W times the per-step cost.
 
@@ -46,7 +46,7 @@ fn splitmix64(state: &mut u64) -> u64 {
 /// splitmix64 keyed only by body index.
 fn make_bodies(n: usize) -> Vec<Body> {
     const SHELLS: [f64; 4] = [1.0e9, 2.0e9, 4.0e9, 8.0e9];
-    const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653_32;
+    const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
     let avg_mass = 5.5e22; // midpoint of the [1e22, 1e23] jitter range
     let total_mass_est = n as f64 * avg_mass;
     let mut rng_state: u64 = 0x5354_454C_4C41_5231; // "STELLAR1"
@@ -156,8 +156,8 @@ fn main() {
     );
     println!();
     println!(
-        "{:>6}  {:>10}  {:>16}  {:>12}  {:>18}  {}",
-        "N", "pairs", "us/force-eval", "us/step", "pair-evals/s", "triggers"
+        "{:>6}  {:>10}  {:>16}  {:>12}  {:>18}  triggers",
+        "N", "pairs", "us/force-eval", "us/step", "pair-evals/s"
     );
     println!("{}", "-".repeat(92));
 

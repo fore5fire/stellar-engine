@@ -669,6 +669,7 @@ mod tests {
         StepConfig {
             integrator: Integrator::Yoshida4,
             softening: 1.0,
+            pn: false,
         }
     }
 

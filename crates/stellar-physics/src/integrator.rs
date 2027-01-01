@@ -21,8 +21,19 @@
 //! a step is exactly `a_external * dt` (see brief §6). Only the *gravity*
 //! acceleration is cached: `external_accel` is caller-supplied per step and
 //! may change between steps, so it must never be part of the cache.
-
-use super::{Body, Vec3d, force};
+///
+/// 1PN gravity (`StepConfig.pn`, default off) is a separate perturbation
+/// kick, not part of that separable-Hamiltonian split: the EIH
+/// acceleration depends on velocities, so it is evaluated at each stage
+/// `(x, v)` after the Newtonian kick and applied with the same
+/// `fraction * dt`, and it is never cached. The combined map is then
+/// **non-symplectic and non-reversible at `O(eps_PN)`**, and the explicit
+/// stage evaluation adds an `O(eps_PN * h^2)` global error to the PN
+/// correction (see `pn` module docs and `docs/research/relativistic.md`
+/// §1). With `pn` off the step is bitwise identical to the Newtonian
+/// Yoshida/leapfrog step. PN is a perturbation on top of Newtonian
+/// gravity, never a replacement for it.
+use super::{Body, Vec3d, force, pn};
 use serde::{Deserialize, Serialize};
 
 /// Integrator flavour. `Leapfrog2` is the fallback; `Yoshida4` is default.
@@ -39,6 +50,22 @@ pub struct StepConfig {
     pub integrator: Integrator,
     /// Plummer softening length, m. Should be <= smallest body radius.
     pub softening: f64,
+    /// Apply the 1PN (first post-Newtonian) EIH perturbation kick at
+    /// every kick site (4 for `Yoshida4`, 2 for `Leapfrog2`), after the
+    /// Newtonian kick at that site, with the same `fraction * dt`,
+    /// evaluated at the stage state `(x, v_after_newtonian_kick)`.
+    ///
+    /// Default `false`. When off, the step is bitwise identical to the
+    /// Newtonian step (the PN evaluation is skipped entirely). When
+    /// on, the map is **non-symplectic and non-reversible at
+    /// `O(eps_PN)`** and the PN correction carries an
+    /// `O(eps_PN * h^2)` global error — this is a perturbation on top
+    /// of Newtonian gravity, not a replacement for it, and the PN
+    /// accelerations are never cached in [`AccelCache`] (they depend
+    /// on velocities, not positions only). See `pn` module docs and
+    /// `docs/research/relativistic.md` §1.
+    #[serde(default)]
+    pub pn: bool,
 }
 
 impl Default for StepConfig {
@@ -46,6 +73,7 @@ impl Default for StepConfig {
         Self {
             integrator: Integrator::default(),
             softening: 1.0,
+            pn: false,
         }
     }
 }
@@ -158,8 +186,8 @@ pub fn step_yoshida4_cached(
     cache: &mut AccelCache,
 ) {
     match config.integrator {
-        Integrator::Leapfrog2 => leapfrog_cached(bodies, dt, config.softening, cache),
-        Integrator::Yoshida4 => yoshida4_cached(bodies, dt, config.softening, cache),
+        Integrator::Leapfrog2 => leapfrog_cached(bodies, dt, config.softening, config.pn, cache),
+        Integrator::Yoshida4 => yoshida4_cached(bodies, dt, config.softening, config.pn, cache),
     }
 }
 
@@ -169,23 +197,41 @@ pub fn step_yoshida4_cached(
 /// kick (w1/2) -> drift (w1) -> kick ((w1+w0)/2) -> drift (w0)
 /// -> kick ((w1+w0)/2) -> drift (w1) -> kick (w1/2)
 /// ```
-fn yoshida4_cached(bodies: &mut [Body], dt: f64, eps: f64, cache: &mut AccelCache) {
+fn yoshida4_cached(
+    bodies: &mut [Body],
+    dt: f64,
+    eps: f64,
+    pn_enabled: bool,
+    cache: &mut AccelCache,
+) {
     // First kick reuses the previous step's final-kick acceleration.
     cache.ensure(bodies, eps);
     let first = cache.take_accel();
     kick(bodies, &first, KICK1, dt);
+    if pn_enabled {
+        pn_kick(bodies, KICK1, dt);
+    }
 
     drift(bodies, W1, dt);
     let acc = force::compute_accelerations(bodies, eps);
     kick(bodies, &acc, KICK2, dt);
+    if pn_enabled {
+        pn_kick(bodies, KICK2, dt);
+    }
 
     drift(bodies, W0, dt); // negative: intentional, see module docs
     let acc = force::compute_accelerations(bodies, eps);
     kick(bodies, &acc, KICK2, dt);
+    if pn_enabled {
+        pn_kick(bodies, KICK2, dt);
+    }
 
     drift(bodies, W1, dt);
     let acc = force::compute_accelerations(bodies, eps);
     kick(bodies, &acc, KICK1, dt);
+    if pn_enabled {
+        pn_kick(bodies, KICK1, dt);
+    }
 
     // The final acceleration is at the new positions: cache it for the
     // next step's first kick.
@@ -195,17 +241,44 @@ fn yoshida4_cached(bodies: &mut [Body], dt: f64, eps: f64, cache: &mut AccelCach
 
 /// Single kick-drift-kick leapfrog step, with the same first-kick caching
 /// as the Yoshida path: 1 new force evaluation per step in steady state.
-fn leapfrog_cached(bodies: &mut [Body], dt: f64, eps: f64, cache: &mut AccelCache) {
+fn leapfrog_cached(
+    bodies: &mut [Body],
+    dt: f64,
+    eps: f64,
+    pn_enabled: bool,
+    cache: &mut AccelCache,
+) {
     cache.ensure(bodies, eps);
     let first = cache.take_accel();
     kick(bodies, &first, 0.5, dt);
+    if pn_enabled {
+        pn_kick(bodies, 0.5, dt);
+    }
 
     drift(bodies, 1.0, dt);
     let acc = force::compute_accelerations(bodies, eps);
     kick(bodies, &acc, 0.5, dt);
+    if pn_enabled {
+        pn_kick(bodies, 0.5, dt);
+    }
 
     cache.store(bodies, acc, eps);
     consume_external(bodies);
+}
+
+/// 1PN perturbation kick: `v += a_1PN(x, v) * fraction * dt`, evaluated
+/// at the current stage state (positions unchanged by a kick, velocity
+/// as left by the Newtonian kick at this site). Uncached, by design:
+/// `a_1PN` depends on velocities, which change in every kick. Only
+/// called when `StepConfig.pn` is set; when it is not, no arithmetic
+/// is performed and the Newtonian step is bitwise unchanged.
+fn pn_kick(bodies: &mut [Body], fraction: f64, dt: f64) {
+    let velocities: Vec<Vec3d> = bodies.iter().map(|b| b.velocity).collect();
+    let pn_acc = pn::compute_pn_accelerations(bodies, &velocities);
+    let scale = fraction * dt;
+    for (body, a) in bodies.iter_mut().zip(pn_acc.iter()) {
+        body.velocity += *a * scale;
+    }
 }
 
 /// Kick: `v += (a_gravity + a_external) * fraction * dt`.
@@ -453,6 +526,7 @@ mod tests {
             let cfg = StepConfig {
                 integrator,
                 softening: 0.0,
+                pn: false,
             };
             step_yoshida4(&mut bodies, 10.0, &cfg);
             let body = &bodies[0];
@@ -481,6 +555,7 @@ mod tests {
             let cfg = StepConfig {
                 integrator,
                 softening: 0.0,
+                pn: false,
             };
             let mut cached_bodies = two_body();
             let mut uncached_bodies = two_body();
@@ -520,5 +595,164 @@ mod tests {
             assert_eq!(c.position, r.position, "stale cache used after mutation");
             assert_eq!(c.velocity, r.velocity, "stale cache used after mutation");
         }
+    }
+
+    /// Relative position and radial rate `n . v_rel` of body 1 about body 0.
+    fn relative_state(bodies: &[Body]) -> (Vec3d, f64) {
+        let rel = bodies[1].position - bodies[0].position;
+        let v_rel = bodies[1].velocity - bodies[0].velocity;
+        (rel, rel.normalize_or_zero().dot(v_rel))
+    }
+
+    /// Measure mean perihelion precession (rad/orbit), the max
+    /// relative deviation of the *Newtonian* energy diagnostic over
+    /// `orbits` periapsis-to-periapsis intervals, and the spread of
+    /// that energy sampled only at periapsis crossings. The latter
+    /// is the boundedness check: at fixed orbital phase the PN
+    /// correction to the Newtonian energy repeats, so its spread
+    /// measures secular drift, whereas the all-step max includes
+    /// the expected O(eps_PN) phase oscillation. Periapsis crossings
+    /// are detected by the sign change of the radial rate and the
+    /// angle / energy are linearly interpolated between the
+    /// bracketing steps, so the sampling error is O(dt^2), not O(dt).
+    fn measure_precession(
+        e: f64,
+        a: f64,
+        steps_per_orbit: usize,
+        orbits: usize,
+        pn_enabled: bool,
+    ) -> (f64, f64, f64) {
+        let (mut bodies, period) = eccentric_orbit(e, a);
+        let cfg = StepConfig {
+            softening: 0.0,
+            pn: pn_enabled,
+            ..Default::default()
+        };
+        let dt = period / steps_per_orbit as f64;
+        let e0 = total_energy(&bodies, 0.0);
+        let (mut prev_rel, mut prev_rdot) = relative_state(&bodies);
+        let mut last_angle = 0.0f64; // initial state is periapsis on +x
+        let mut crossings = 0usize;
+        let mut max_energy_rel = 0.0f64;
+        let mut prev_energy = e0;
+        let mut periapsis_energies: Vec<f64> = vec![e0];
+        let mut cache = AccelCache::new();
+        let max_steps = (orbits + 2) * steps_per_orbit;
+        for _ in 0..max_steps {
+            if crossings >= orbits {
+                break;
+            }
+            step_yoshida4_cached(&mut bodies, dt, &cfg, &mut cache);
+            let (rel, rdot) = relative_state(&bodies);
+            let energy = total_energy(&bodies, 0.0);
+            if prev_rdot < 0.0 && rdot >= 0.0 {
+                let frac = -prev_rdot / (rdot - prev_rdot);
+                periapsis_energies.push(prev_energy + (energy - prev_energy) * frac);
+                let interp = prev_rel + (rel - prev_rel) * frac;
+                let mut angle = interp.y.atan2(interp.x);
+                while angle < last_angle - PI {
+                    angle += 2.0 * PI;
+                }
+                while angle > last_angle + PI {
+                    angle -= 2.0 * PI;
+                }
+                last_angle = angle;
+                crossings += 1;
+            }
+            prev_rel = rel;
+            prev_rdot = rdot;
+            prev_energy = energy;
+            max_energy_rel = max_energy_rel.max((energy - e0).abs() / e0.abs());
+        }
+        assert_eq!(crossings, orbits, "periapsis crossings found: {crossings}");
+        let periapsis_spread = (periapsis_energies
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max)
+            - periapsis_energies
+                .iter()
+                .cloned()
+                .fold(f64::INFINITY, f64::min))
+            / e0.abs();
+        (last_angle / orbits as f64, max_energy_rel, periapsis_spread)
+    }
+
+    #[test]
+    fn pn_default_off_and_pn_on_differs() {
+        assert!(!StepConfig::default().pn, "pn must default to off");
+        let period = 2.0 * PI * ((1.0e9f64).powi(3) / (crate::G * 2.0e30)).sqrt();
+        let dt = period / 200.0;
+        let cfg_off = StepConfig {
+            softening: 0.0,
+            pn: false,
+            ..Default::default()
+        };
+        let cfg_on = StepConfig {
+            pn: true,
+            ..cfg_off.clone()
+        };
+        let mut off_cached = two_body();
+        let mut off_uncached = two_body();
+        let mut on = two_body();
+        let mut cache = AccelCache::new();
+        for _ in 0..200 {
+            step_yoshida4_cached(&mut off_cached, dt, &cfg_off, &mut cache);
+            step_yoshida4(&mut off_uncached, dt, &cfg_off);
+            step_yoshida4(&mut on, dt, &cfg_on);
+        }
+        // PN off: cached and uncached are bitwise identical (the
+        // PN branch is skipped entirely, no extra arithmetic).
+        for (c, u) in off_cached.iter().zip(off_uncached.iter()) {
+            assert_eq!(c.position, u.position, "pn-off position mismatch");
+            assert_eq!(c.velocity, u.velocity, "pn-off velocity mismatch");
+        }
+        // PN on: the perturbation actually changes the trajectory.
+        assert_ne!(on[1].position, off_cached[1].position);
+        assert_ne!(on[1].velocity, off_cached[1].velocity);
+    }
+
+    #[test]
+    fn perihelion_precession_matches_1pn_formula() {
+        // Small e, softening 0, 100 orbits. a = 5e7 m gives
+        // GM/(a c^2) ~ 3e-5: the 1PN effect is ~1.9e-4 rad/orbit,
+        // large against Yoshida truncation at 2000 steps/orbit
+        // but still deep in the weak-field regime.
+        let (e, a) = (0.1, 5.0e7);
+        let m_total = 2.0e30 + 1.0;
+        let expected = 6.0 * PI * crate::G * m_total / (a * (1.0 - e * e) * crate::C * crate::C);
+        let (measured, max_energy_rel, periapsis_spread) =
+            measure_precession(e, a, 2000, 100, true);
+        assert!(
+            (measured - expected).abs() / expected < 0.05,
+            "perihelion precession {measured:.6e} rad/orbit vs expected {expected:.6e} (rel err {:.3e})",
+            (measured - expected).abs() / expected
+        );
+        // Newtonian energy is not the 1PN conserved quantity, and
+        // the explicit stage PN kick is non-symplectic, so the
+        // Newtonian diagnostic drifts secularly at O(eps_PN * h)
+        // per orbit (measured: 2.46e-4 over 100 orbits at 2000
+        // steps/orbit, halving when h halves). It must nevertheless
+        // stay bounded at this resolution — no blow-up / order-
+        // unity loss — over the 100 orbits.
+        assert!(
+            max_energy_rel < 1.0e-3,
+            "Newtonian energy not bounded with PN on: max rel dev {max_energy_rel:.3e}"
+        );
+        assert!(
+            periapsis_spread < 1.0e-3,
+            "Newtonian energy at periapsis not bounded with PN on: spread {periapsis_spread:.3e}"
+        );
+    }
+
+    #[test]
+    fn pn_off_has_no_precession() {
+        let (e, a) = (0.1, 5.0e7);
+        let m_total = 2.0e30 + 1.0;
+        let expected = 6.0 * PI * crate::G * m_total / (a * (1.0 - e * e) * crate::C * crate::C);
+        let (measured, _, _) = measure_precession(e, a, 2000, 10, false);
+        assert!(
+            measured.abs() < 0.1 * expected,
+            "Newtonian precession {measured:.3e} rad/orbit should be ~0 (1PN scale {expected:.3e})"
+        );
     }
 }

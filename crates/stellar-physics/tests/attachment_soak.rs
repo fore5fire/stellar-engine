@@ -58,6 +58,7 @@ fn step_cfg() -> StepConfig {
     StepConfig {
         integrator: Integrator::Yoshida4,
         softening: 0.0,
+        pn: false,
     }
 }
 

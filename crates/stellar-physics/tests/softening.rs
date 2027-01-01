@@ -14,8 +14,8 @@
 use std::f64::consts::PI;
 
 use stellar_physics::{
-    compute_accelerations, potential_energy, step_yoshida4_cached, Body, BodyId, Integrator, Kind,
-    StepConfig, Vec3d, G,
+    Body, BodyId, G, Integrator, Kind, StepConfig, Vec3d, compute_accelerations, potential_energy,
+    step_yoshida4_cached,
 };
 
 fn total_energy(bodies: &[Body], eps: f64) -> f64 {

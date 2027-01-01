@@ -768,7 +768,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            results.iter().map(|v| v.flatten_clone().as_bool() == Ok(false)).collect::<Vec<_>>(),
+            results
+                .iter()
+                .map(|v| v.flatten_clone().as_bool() == Ok(false))
+                .collect::<Vec<_>>(),
             vec![true, true, true]
         );
         let guard = state.lock().unwrap();

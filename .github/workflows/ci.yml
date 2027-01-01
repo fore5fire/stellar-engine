@@ -38,3 +38,48 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: WASM check (demo)
         run: cargo check -p stellar-demo --target wasm32-unknown-unknown
+
+  # Platform breakage (cfg-gated code, Windows/macOS-only API misuse, target-
+  # specific deps) should surface on PRs, not at release time. Linux is
+  # covered by `test`; this matrix covers the other release targets.
+  # fail-fast: false keeps failures attributable per platform.
+  check-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Check demo (${{ matrix.target }})
+        run: cargo check -p stellar-demo --target ${{ matrix.target }}
+      # Engine check on macOS/Windows catches cfg issues early, before release.
+      - name: Check physics and engine (${{ matrix.target }})
+        run: cargo check -p stellar-physics -p stellar-engine --target ${{ matrix.target }}
+
+  # Demo clippy is warning-only for now: stellar-demo has known warnings and
+  # no -D warnings gate, so this reports without blocking merges. Promote to
+  # a hard gate (drop continue-on-error, add -D warnings) once warnings clear.
+  demo-clippy:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: demo-clippy-linux
+      - name: Clippy (demo, all targets, warning-only)
+        run: cargo clippy -p stellar-demo --all-targets

@@ -16,4 +16,5 @@
 
 pub mod physics;
 
+pub use physics::collision::{CollisionEvent, CollisionGrid, Hit, earliest_impact, time_of_impact};
 pub use physics::{Body, BodyId, PhysicsWorld, Vec3d};

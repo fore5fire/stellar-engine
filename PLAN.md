@@ -84,3 +84,6 @@ to be stable for > 2 h, just visually interesting for a while.
 |---|---|---|
 | 2027-01-01 | Bootstrap: master prompt saved, plan written, toolchain verified, Bevy 0.20.1 API surveyed, asset host probed | orchestrator |
 | 2027-01-01 | Physics research briefs dispatched (integrator + collision) | orchestrator |
+| 2027-01-01 | Integrator brief landed: Yoshida-4 verified (matches impl coefficients). Collision brief landed: q-form TOI + ship-centric hash broad phase. | glimmer subagents |
+| 2027-01-01 | API key caps at 4 parallel requests (observed 429s); run ≤3 concurrent agents. | orchestrator |
+| 2027-01-01 | CI + release workflows, web shell, README, demo-system spec drafted. | orchestrator |

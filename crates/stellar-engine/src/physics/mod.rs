@@ -4,13 +4,14 @@
 //! this state into f32 local-frame transforms (see `docs/adr/0002`).
 
 mod body;
+pub mod collision;
 mod force;
 mod integrator;
 mod world;
 
 pub use body::{Body, BodyId, Kind};
 pub use force::compute_accelerations;
-pub use integrator::{Integrator, StepConfig, step_yoshida4};
+pub use integrator::{AccelCache, Integrator, StepConfig, step_yoshida4, step_yoshida4_cached};
 pub use world::PhysicsWorld;
 
 /// Double-precision 3-vector (SI). A thin alias over glam's `DVec3` so the

@@ -4,7 +4,7 @@
 //! and read positions; the world advances them. Rendering, camera, and input
 //! live outside this module.
 
-use super::{Body, BodyId, StepConfig, Vec3d, integrator::step_yoshida4};
+use super::{AccelCache, Body, BodyId, StepConfig, Vec3d, integrator::step_yoshida4_cached};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -13,6 +13,12 @@ pub struct PhysicsWorld {
     next_id: u64,
     pub step_count: u64,
     pub sim_time_s: f64,
+    /// Cached gravity accelerations for the next step's first kick.
+    /// Derived state, not part of the logical world: skipped on
+    /// (de)serialisation, so a restored world recomputes it on its
+    /// first step.
+    #[serde(skip)]
+    accel_cache: AccelCache,
 }
 
 impl PhysicsWorld {
@@ -59,7 +65,7 @@ impl PhysicsWorld {
 
     /// Advance the world by `dt` seconds using the configured integrator.
     pub fn step(&mut self, dt: f64, config: &StepConfig) {
-        step_yoshida4(&mut self.bodies, dt, config);
+        step_yoshida4_cached(&mut self.bodies, dt, config, &mut self.accel_cache);
         self.step_count += 1;
         self.sim_time_s += dt;
     }

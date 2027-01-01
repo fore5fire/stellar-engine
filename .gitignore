@@ -1,0 +1,28 @@
+# Rust build artifacts (local builds use CARGO_TARGET_DIR=/tmp/stellar-target,
+# but a bare `cargo build` must not pollute the repo).
+/target/
+**/target/
+
+# Runtime save data (quicksaves/autosaves are user-local, not content).
+/saves/
+
+# Release packaging scratch.
+dist/
+
+# Editor / OS noise.
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.iml
+
+# Temp files from atomic writes.
+*.tmp.*
+*.tmp
+
+# Screenshots in docs/ are verification artifacts and ARE tracked.
+# Local ad-hoc captures go here instead:
+/shots/

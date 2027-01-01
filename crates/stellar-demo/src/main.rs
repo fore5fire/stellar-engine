@@ -19,8 +19,10 @@ mod system;
 #[path = "asset_tests.rs"]
 mod asset_tests;
 
+use bevy::asset::LoadState;
 use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::gltf::Gltf;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::render::view::Msaa;
@@ -74,6 +76,53 @@ struct ShipControl {
     /// Whether the predicted-orbit markers are drawn (O key; default on).
     show_orbit: bool,
 }
+
+/// Asset path for the player-ship glTF, relative to
+/// `AssetPlugin::default().file_path` (`assets/`). Bevy resolves it
+/// from the working directory, so this assumes the demo is run with
+/// the crate's `assets/` directory as the asset root (as the headless
+/// `asset_tests` do); if the file is not found there the load fails
+/// and the procedural octahedron marker is kept (see
+/// [`attach_ship_model`]). Keep the path as-is.
+const SHIP_MODEL_PATH: &str = "common-resolve/common_resolve.glb";
+/// Child scale for the loaded ship scene under the ship's `BodyVisual`.
+///
+/// Measured from the GLB's JSON chunk (POSITION accessor min/max,
+/// propagated through the node hierarchy): native world AABB is
+/// X 104.0, Y 22.03, Z 244.8 units (visible-only: 102.24 x 22.03 x 244.8),
+/// longest axis Z, centre near (0, 3.44, -2.1). The parent visual is
+/// scaled by `radius * 0.25` = 20 * 0.25 = 5 m (see
+/// `stellar_engine::render::body_render::visual_scale`), so the model's
+/// world length is `5 * SHIP_MODEL_CHILD_SCALE * 244.8`; 0.0245 gives
+/// ~30 m long (12.7 m wide, 2.7 m high), inside the 20-40 m target.
+/// Model forward is +Z (bow/Collision_Bow at Z ~+120, MainEngines at
+/// Z ~-124), matching the demo's thrust convention, so no extra
+/// rotation is applied — the child inherits the parent's scale and
+/// `sync_ship_orientation` rotation.
+const SHIP_MODEL_CHILD_SCALE: f32 = 0.0245;
+/// Frames to wait for the ship model before warning (but keep waiting):
+/// ~10 s at 60 fps. The load is expected to be far faster; this only
+/// surfaces a stuck load instead of leaving it silent.
+const SHIP_MODEL_WARN_AFTER_FRAMES: u32 = 600;
+
+#[derive(Resource, Clone, Copy, PartialEq, Eq, Default)]
+enum ShipModelState {
+    #[default]
+    Waiting,
+    Attached,
+    Failed,
+}
+
+#[derive(Resource)]
+struct ShipModel {
+    handle: Handle<Gltf>,
+    state: ShipModelState,
+    wait_frames: u32,
+    warned_slow: bool,
+}
+
+#[derive(Component)]
+struct ShipModelRoot;
 
 #[derive(Resource, Default)]
 struct ScreenshotRequest {
@@ -142,7 +191,18 @@ fn main() {
     }
 
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
+        .add_plugins(
+            DefaultPlugins
+                // Absolute asset root (crate assets dir) so loads work
+                // regardless of CWD or CARGO_TARGET_DIR location.
+                .set(AssetPlugin {
+                    file_path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("assets")
+                        .to_string_lossy()
+                        .into_owned(),
+                    ..default()
+                })
+                .set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Stellar — Pocket System".into(),
                 resolution: WindowResolution::new(1280, 720),
@@ -182,14 +242,20 @@ fn main() {
             taken: false,
             delay_s: 3.0,
         })
+        // No explicit glTF plugin: `DefaultPlugins` already adds
+        // `bevy_gltf::GltfPlugin` under the `3d` feature (verified in
+        // bevy_internal 0.20.1 `default_plugins.rs`; the workspace
+        // enables `3d` for `bevy`). Adding it again would be a duplicate.
         .add_plugins((BodyRenderPlugin, StarfieldPlugin, LightingPlugin))
-        .add_systems(Startup, setup)
+        .add_systems(Startup, (setup, load_ship_model))
         .add_systems(
             Update,
             (
                 handle_input,
                 step_physics,
                 recenter_on_ship,
+                attach_ship_model,
+                hide_ship_helper_nodes,
                 update_camera.after(sync_body_transforms),
                 sync_ship_orientation.after(sync_body_transforms),
                 update_predicted_orbit
@@ -242,6 +308,168 @@ fn setup(mut commands: Commands) {
             ..default()
         },
     ));
+}
+
+/// Starts loading the player-ship glTF (Startup). Only the handle is
+/// stored here: `BodyRenderPlugin::reconcile_body_visuals` spawns the
+/// ship's `BodyVisual` on the first Update, so attaching the scene is
+/// deferred to [`attach_ship_model`]. Bevy 0.20 has no `GltfAsset`
+/// type — the loaded asset is `bevy::gltf::Gltf` (the task brief's
+/// `GltfAsset`/`GltfScene` names are pre-0.20); spawning uses
+/// `WorldAssetRoot` on `Gltf::scenes[0]` instead.
+fn load_ship_model(mut commands: Commands, asset_server: Res<AssetServer>) {
+    let handle: Handle<Gltf> = asset_server.load(SHIP_MODEL_PATH);
+    info!("loading ship model {SHIP_MODEL_PATH:?}");
+    commands.insert_resource(ShipModel {
+        handle,
+        state: ShipModelState::Waiting,
+        wait_frames: 0,
+        warned_slow: false,
+    });
+}
+
+/// Attaches the loaded ship scene as a child of the ship's `BodyVisual`
+/// (query `(&BodyVisual, Entity)` filtered to `kind == Kind::Ship`).
+///
+/// Runs every Update until it attaches or gives up, because both the
+/// asset and the visual entity appear asynchronously. The child
+/// inherits the parent visual's `radius * 0.25` scale and its
+/// `sync_ship_orientation` rotation; [`SHIP_MODEL_CHILD_SCALE`] is
+/// applied on the child itself. On success the parent's procedural
+/// octahedron (`Mesh3d`/`MeshMaterial3d`) is removed so the model
+/// replaces — rather than sits inside — the marker.
+///
+/// Fallback: on `LoadState::Failed` (the polling equivalent of
+/// `AssetLoadFailedEvent<Gltf>`; the load state is checked before any
+/// spawn attempt) or a scene-less `Gltf`, log a warning, mark the
+/// model `Failed`, and leave the octahedron untouched. A model that
+/// simply has not arrived yet is waited on (with one slow-load
+/// warning); nothing here panics.
+fn attach_ship_model(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    gltfs: Res<Assets<Gltf>>,
+    world_assets: Res<Assets<WorldAsset>>,
+    mut model: ResMut<ShipModel>,
+    visuals: Query<(Entity, &BodyVisual)>,
+) {
+    if model.state != ShipModelState::Waiting {
+        return;
+    }
+    if let Some(LoadState::Failed(err)) = asset_server.get_load_state(&model.handle) {
+        warn!("ship model {SHIP_MODEL_PATH:?} failed to load ({err:?}); keeping octahedron marker");
+        model.state = ShipModelState::Failed;
+        return;
+    }
+    let Some(gltf) = gltfs.get(&model.handle) else {
+        model.wait_frames += 1;
+        if model.wait_frames == SHIP_MODEL_WARN_AFTER_FRAMES && !model.warned_slow {
+            model.warned_slow = true;
+            warn!(
+                "ship model {SHIP_MODEL_PATH:?} still not loaded after \
+                 {SHIP_MODEL_WARN_AFTER_FRAMES} frames; keeping octahedron marker meanwhile"
+            );
+        }
+        return;
+    };
+    let Some(scene) = gltf.scenes.first().cloned() else {
+        warn!("ship model {SHIP_MODEL_PATH:?} loaded with no scenes; keeping octahedron marker");
+        model.state = ShipModelState::Failed;
+        return;
+    };
+    // The scene is a `WorldAsset` sub-asset; wait until it itself is
+    // resident before spawning a root for it.
+    if world_assets.get(&scene).is_none() {
+        return;
+    }
+    let Some((ship, _)) = visuals.iter().find(|(_, v)| v.kind == Kind::Ship) else {
+        return; // reconcile_body_visuals has not spawned it yet
+    };
+    commands.entity(ship).with_children(|parent| {
+        parent.spawn((
+            ShipModelRoot,
+            WorldAssetRoot(scene),
+            Transform::from_scale(Vec3::splat(SHIP_MODEL_CHILD_SCALE)),
+        ));
+        // Ship-local fill light: the chase camera usually sees the hull's
+        // shadowed side, which reads as pure black. A short-range warm
+        // point light (no shadows) lifts the hull so it reads as a
+        // starship at a glance. Parent-space units: the visual is scaled
+        // by radius * 0.25 (5 m), so a local offset of 1 is ~5 m. Placed
+        // aft/down toward the camera (negative Z = behind the bow), not
+        // forward — verification-6 showed a forward light underlights
+        // the visible stern faces.
+        parent.spawn((
+            PointLight {
+                color: Color::srgb(1.0, 0.9, 0.78),
+                intensity: 10_000_000.0,
+                range: 200.0,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(-1.5, -1.0, -3.0),
+        ));
+    });
+    commands
+        .entity(ship)
+        .remove::<(Mesh3d, MeshMaterial3d<StandardMaterial>)>();
+    model.state = ShipModelState::Attached;
+    info!(
+        "attached ship model {SHIP_MODEL_PATH:?} (child scale {SHIP_MODEL_CHILD_SCALE}) to ship visual"
+    );
+}
+
+/// Viewer rule from `viewer/load.js`:
+/// `/^(Collision|Trigger)(_|$)|_Light_Unsafe/` — game-logic helper
+/// shapes (`Collision_*`, `Trigger_*`, `*_Light_Unsafe`) that carry
+/// real meshes and must not render.
+fn is_helper_node(name: &str) -> bool {
+    name == "Collision"
+        || name.starts_with("Collision_")
+        || name == "Trigger"
+        || name.starts_with("Trigger_")
+        || name.contains("_Light_Unsafe")
+}
+
+/// Hides helper nodes in the spawned ship scene.
+///
+/// `WorldAssetRoot` instantiation is deferred (the spawner runs after
+/// `Update`), and Bevy 0.20's scene spawn gives every glTF node a
+/// `Name`, so filtering is done after spawn: walk the
+/// [`ShipModelRoot`]'s descendants every frame and set
+/// `Visibility::Hidden` on helper-named nodes (hiding a node hides
+/// its subtree). Idempotent and cheap (one ship, ~310 nodes); a
+/// no-op before the instance materialises or after all helpers are
+/// hidden.
+fn hide_ship_helper_nodes(
+    mut nodes: Query<(Entity, Option<&Name>, &mut Visibility, &Children)>,
+    roots: Query<Entity, With<ShipModelRoot>>,
+) {
+    let mut stack: Vec<Entity> = Vec::new();
+    for root in &roots {
+        if let Ok((_, _, _, children)) = nodes.get(root) {
+            // `Children::iter()` already yields `Entity` by value.
+            stack.extend(children.iter());
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    while let Some(entity) = stack.pop() {
+        if !visited.insert(entity) {
+            continue;
+        }
+        let children: Vec<Entity> = if let Ok((_, name, mut visibility, children)) =
+            nodes.get_mut(entity)
+        {
+            if name.is_some_and(|n| is_helper_node(n.as_str())) && *visibility != Visibility::Hidden
+            {
+                *visibility = Visibility::Hidden;
+            }
+            children.iter().collect()
+        } else {
+            Vec::new()
+        };
+        stack.extend(children);
+    }
 }
 
 /// Mouse look + warp/pause keys. Ship attitude is kinematic; thrust is
@@ -686,6 +914,43 @@ mod tests {
         }
         // E = 0 anchors on the ship for the near-circular case.
         assert!((points[0] - Vec3::new(radius as f32, 0.0, 0.0)).length() < 1.0);
+    }
+
+    #[test]
+    fn helper_node_filter_matches_viewer_rule() {
+        for helper in [
+            "Collision",
+            "Collision_Bow",
+            "Collision_AirlockDoor_01",
+            "Trigger",
+            "Trigger_Zone",
+            "Airlock_01_Light_Unsafe",
+            "X_Light_UnsafeY",
+        ] {
+            assert!(is_helper_node(helper), "{helper} should be hidden");
+        }
+        for visible in [
+            "CommonResolve",
+            "Bridge",
+            "CollisionX",
+            "TriggerX",
+            "Airlock_01_Light_Safe",
+            "EngineLight_1",
+            "MainEngines",
+        ] {
+            assert!(!is_helper_node(visible), "{visible} should stay visible");
+        }
+    }
+
+    #[test]
+    fn ship_model_child_scale_gives_20_to_40_m_ship() {
+        // Native longest extent 244.8, parent visual scale 5 m
+        // (ship radius 20 * 0.25): world length = 5 * scale * 244.8.
+        let world_length = 5.0 * SHIP_MODEL_CHILD_SCALE * 244.8;
+        assert!(
+            (20.0..=40.0).contains(&world_length),
+            "world length {world_length} m outside 20-40 m target"
+        );
     }
 
     #[test]

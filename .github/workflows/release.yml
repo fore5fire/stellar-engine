@@ -1,0 +1,95 @@
+name: Release
+
+# Triggered by pushing a vX.Y.Z tag (e.g. v0.1.0). Builds native binaries for
+# Windows / Linux / macOS and a WebAssembly bundle, then uploads all artifacts
+# to the GitHub release. See docs/releases.md for the release procedure.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: stellar-demo-linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: stellar-demo-windows-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: stellar-demo-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release
+        run: cargo build --release -p stellar-demo --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            cp "target/${{ matrix.target }}/release/stellar-demo.exe" "dist/${{ matrix.artifact }}.exe"
+          else
+            cp "target/${{ matrix.target }}/release/stellar-demo" "dist/${{ matrix.artifact }}"
+            chmod +x "dist/${{ matrix.artifact }}"
+          fi
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}${{ matrix.os == 'windows-latest' && '.exe' || '' }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz
+
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+      - name: Install wasm-bindgen-cli
+        uses: jetli/wasm-bindgen-action@v0.2.0
+        with:
+          version: "0.2.106"
+      - name: Build WASM
+        run: |
+          cargo build --release -p stellar-demo --target wasm32-unknown-unknown
+          mkdir -p dist/stellar-demo-web
+          wasm-bindgen --target web --out-dir dist/stellar-demo-web \
+            target/wasm32-unknown-unknown/release/stellar_demo.wasm
+          cp crates/stellar-demo/web/index.html dist/stellar-demo-web/
+          (cd dist && tar -czf stellar-demo-web.tar.gz stellar-demo-web)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stellar-demo-web
+          path: dist/stellar-demo-web.tar.gz
+
+  publish:
+    needs: [build-native, build-web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.tar.gz
+          generate_release_notes: true

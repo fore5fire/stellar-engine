@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stellar Demo</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #020306; overflow: hidden; height: 100%; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #status {
+    position: fixed; left: 12px; bottom: 10px; color: #cfe3ff;
+    font: 13px/1.5 system-ui, sans-serif; pointer-events: none;
+    text-shadow: 0 1px 3px #000;
+  }
+</style>
+</head>
+<body>
+<canvas id="bevy"></canvas>
+<div id="status">Stellar demo loading…</div>
+<script type="module">
+  import init from "./stellar_demo.js";
+  const status = document.getElementById("status");
+  try {
+    await init({ canvas: document.getElementById("bevy") });
+    status.textContent = "Stellar demo — WASD / arrows thrust, mouse look, Shift boost, F focus next body";
+  } catch (e) {
+    status.textContent = "Failed to start: " + e;
+    console.error(e);
+  }
+</script>
+</body>
+</html>

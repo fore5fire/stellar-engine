@@ -26,8 +26,8 @@ use std::f64::consts::PI;
 
 use stellar_physics::{
     ApproachState, Body, BodyId, CaptureCriteria, CaptureOutcome, CaptureReject, CollisionFilter,
-    ContactConfig, DockPort, G, Integrator, Kind, PhysicsWorld, PortId, Quatd, StepConfig,
-    Vec3d, advance_with_contacts, evaluate_capture, port_state, potential_energy, undock,
+    ContactConfig, DockPort, G, Integrator, Kind, PhysicsWorld, PortId, Quatd, StepConfig, Vec3d,
+    advance_with_contacts, evaluate_capture, port_state, potential_energy, undock,
 };
 
 // Planet / station / ship constants (SI).
@@ -121,7 +121,10 @@ fn capture_with_dwell(world: &mut PhysicsWorld, port: &DockPort) {
                 matches!(outcome, CaptureOutcome::Pending { .. }),
                 "dwell call {i}: expected Pending, got {outcome:?}"
             );
-            assert!(!world.attachments.is_child(SHIP), "docked before dwell elapsed");
+            assert!(
+                !world.attachments.is_child(SHIP),
+                "docked before dwell elapsed"
+            );
         } else {
             assert!(
                 matches!(outcome, CaptureOutcome::Accepted { .. }),
@@ -159,7 +162,10 @@ fn assert_pinned(world: &PhysicsWorld, step: usize) {
         child.velocity, carrier.velocity
     );
     assert_eq!(child.external_accel, Vec3d::ZERO, "step {step}");
-    assert!(child.position.is_finite() && child.velocity.is_finite(), "step {step}");
+    assert!(
+        child.position.is_finite() && child.velocity.is_finite(),
+        "step {step}"
+    );
 }
 
 fn advance_no_events(world: &mut PhysicsWorld, dt: f64, step: usize) {
@@ -265,8 +271,14 @@ fn undock_at_substep_500_restores_free_flight_and_recapture_needs_criteria() {
         CaptureOutcome::Pending { dwell_s: 0.0 },
         "zero-dt evaluation must not dock"
     );
-    assert_eq!(try_capture(&mut world, 0.25), CaptureOutcome::Pending { dwell_s: 0.25 });
-    assert_eq!(try_capture(&mut world, 0.25), CaptureOutcome::Pending { dwell_s: 0.5 });
+    assert_eq!(
+        try_capture(&mut world, 0.25),
+        CaptureOutcome::Pending { dwell_s: 0.25 }
+    );
+    assert_eq!(
+        try_capture(&mut world, 0.25),
+        CaptureOutcome::Pending { dwell_s: 0.5 }
+    );
     assert!(!world.attachments.is_child(SHIP), "docked on partial dwell");
 
     // Free integration resumes: the child drifts away from the port
@@ -308,10 +320,16 @@ fn undock_at_substep_500_restores_free_flight_and_recapture_needs_criteria() {
     for i in 0..4 {
         let outcome = try_capture(&mut world, 0.25);
         if i < 3 {
-            assert!(matches!(outcome, CaptureOutcome::Pending { .. }), "re-capture {i}: {outcome:?}");
+            assert!(
+                matches!(outcome, CaptureOutcome::Pending { .. }),
+                "re-capture {i}: {outcome:?}"
+            );
             assert!(!world.attachments.is_child(SHIP));
         } else {
-            assert!(matches!(outcome, CaptureOutcome::Accepted { .. }), "re-capture {i}: {outcome:?}");
+            assert!(
+                matches!(outcome, CaptureOutcome::Accepted { .. }),
+                "re-capture {i}: {outcome:?}"
+            );
         }
     }
     assert!(world.attachments.is_child(SHIP));
@@ -341,9 +359,8 @@ fn docked_child_follows_station_for_10_orbits_energy_bounded() {
         let dev = (total_energy(&world) - e0).abs() / e0.abs();
         max_energy_rel_dev = max_energy_rel_dev.max(dev);
         // Station still bound in a near-circular orbit of radius ~a.
-        let sep = (world.get(STATION).unwrap().position
-            - world.get(PLANET).unwrap().position)
-            .length();
+        let sep =
+            (world.get(STATION).unwrap().position - world.get(PLANET).unwrap().position).length();
         assert!(
             (sep - ORBIT_RADIUS).abs() / ORBIT_RADIUS < 1e-3,
             "orbit radius drifted to {sep} m after orbit {_orbit}"
@@ -410,7 +427,8 @@ fn approach_boundary(speed: f64) -> (bool, Vec<CaptureOutcome>) {
         }
         // Record only evaluations while still inside the distance
         // gate; after the flyby, TooFar is expected and uninformative.
-        let dist = (world.get(APP_SHIP).unwrap().position - port_state(&world, &port).unwrap().position)
+        let dist = (world.get(APP_SHIP).unwrap().position
+            - port_state(&world, &port).unwrap().position)
             .length();
         if dist <= criteria.max_distance_m {
             outcomes.push(outcome);

@@ -80,7 +80,6 @@
 use super::{
     Body, BodyId, Kind, PhysicsWorld, StepConfig, Vec3d,
     collision::{Hit, time_of_impact},
-    integrator::step_yoshida4_cached,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -456,9 +455,11 @@ pub fn advance_with_contacts(
         let backup: Vec<Body> = world.bodies.clone();
         let backup_contact_state = world.contact_state.clone();
 
-        // 1. Trial-integrate over the remaining interval. Consumes
-        //    (zeroes) external_accel; the backup restores it below.
-        step_yoshida4_cached(&mut world.bodies, remaining, step, &mut world.accel_cache);
+        // 1. Trial-integrate free bodies over the remaining interval
+        //    (attached children are excluded and re-projected from
+        //    their carriers, ADR-0006 §2.4). Consumes (zeroes)
+        //    external_accel; the backup restores it below.
+        super::attachment::integrate_free_bodies(world, remaining, step);
         let trial: Vec<Body> = world.bodies.clone();
 
         // 2. Earliest contact on the integrated chord, canonical order.
@@ -526,8 +527,9 @@ pub fn advance_with_contacts(
             body.position += (t.position - body.position) * s;
             body.velocity += (t.velocity - body.velocity) * s;
         }
-        // Attached children would be re-projected from carriers here
-        // (W2.1); the placeholder attachment state pins nothing.
+        // Pinned children are re-projected from their carriers at
+        // t*, not chord-interpolated (ADR-0006 §2.4).
+        super::attachment::project_attachments(world);
 
         let advanced = s * remaining;
         elapsed += advanced;
@@ -537,8 +539,11 @@ pub fn advance_with_contacts(
         }
         resolutions += 1;
 
-        // 4. Resolve the pair at the interpolated state.
+        // 4. Resolve the pair at the interpolated state. A merge may
+        //    have changed a carrier's state; re-project docked
+        //    children onto their (possibly merged) carriers.
         resolve_hit(world, a_id, b_id, hit, contact, elapsed, &mut events);
+        super::attachment::project_attachments(world);
     }
 
     // External accelerations are instantaneous: zero once at the end

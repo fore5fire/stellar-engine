@@ -14,14 +14,17 @@
 
 pub mod body_render;
 pub mod frame_origin;
+pub mod frames;
 pub mod lighting;
+pub mod lod;
 pub mod starfield;
 
-pub use body_render::{BodyRenderPlugin, BodyVisual, PhysicsState};
+pub use body_render::{BodyLodStates, BodyRenderPlugin, BodyVisual, PhysicsState};
 pub use frame_origin::FrameOrigin;
 pub use lighting::{
     LightingPlatformCaps, LightingPlugin, LightingQuality, ResolvedLighting, StarLight,
     StarLightProfile, StarLightProfiles, StarLightSettings, bloom_for, cascade_config_for,
     default_exposure, illuminance_at, resolve_preset, select_dominant_star, star_light_direction,
 };
+pub use lod::{LodState, LodTier, LodTracker};
 pub use starfield::{Starfield, StarfieldPlugin, StarfieldSettings};

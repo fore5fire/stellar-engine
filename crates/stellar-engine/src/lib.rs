@@ -18,6 +18,9 @@
 // Re-export the whole physics crate as `physics` so existing
 // `stellar_engine::physics::...` paths keep working.
 pub use stellar_physics as physics;
+pub mod cutscene;
+pub mod dock;
+pub mod orbit;
 pub mod perf;
 pub mod render;
 pub mod snapshot;

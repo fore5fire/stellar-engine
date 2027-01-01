@@ -4,7 +4,7 @@
 //! This module is pure measurement. It never changes simulation
 //! behaviour: the [`PerfStatsPlugin`] only observes [`Time`] deltas,
 //! and the game feeds the physics hooks ([`PhysicsTimer`],
-//! [`PerfStats::record_physics`], [`PerfStats::record_pair_evals`])
+//! [`EnginePerfStats::record_physics`], [`EnginePerfStats::record_pair_evals`])
 //! from its existing physics loop. All state lives in f64/`Duration`
 //! arithmetic — never in f32 render-local coordinates — so the numbers
 //! are identical with LOD on or off and at any frame origin.
@@ -21,23 +21,23 @@
 //!   ≤ 2.0 ms p95 for 254 bodies; high-warp spikes are visible as a
 //!   large step count rather than silently absorbed.
 //! * **Force-loop proxy** — pair evaluations counted through
-//!   [`PerfStats::record_pair_evals`], reported as a total and as
+//!   [`EnginePerfStats::record_pair_evals`], reported as a total and as
 //!   evals/second over the last frame. Together with the body count
 //!   and warp this is the `docs/research/gpu-forces.md` trigger log
 //!   (§3 item 5): force-loop share, pair-evals/s and N.
-//! * **Context** — current body count ([`PerfStats::set_body_count`])
-//!   and time warp ([`PerfStats::set_warp`]), refreshed by the game
+//! * **Context** — current body count ([`EnginePerfStats::set_body_count`])
+//!   and time warp ([`EnginePerfStats::set_warp`]), refreshed by the game
 //!   whenever they change.
 //!
 //! # `--bench` probe pattern
 //!
 //! This plugin does **not** parse CLI arguments. It provides
 //! [`BenchProbe`], a flag resource defaulting to disabled, and
-//! [`PerfStats::print_summary`] / [`PerfStats::csv_row`] for output.
+//! [`EnginePerfStats::print_summary`] / [`EnginePerfStats::csv_row`] for output.
 //! The game wires the flag — e.g. in the demo:
 //!
 //! ```rust,ignore
-//! use stellar_engine::perf::{BenchProbe, PerfStats, PerfStatsPlugin};
+//! use stellar_engine::perf::{BenchProbe, EnginePerfStats, PerfStatsPlugin};
 //!
 //! let bench = std::env::args().any(|a| a == "--bench");
 //! app.add_plugins(PerfStatsPlugin);
@@ -45,12 +45,12 @@
 //!     app.insert_resource(BenchProbe::new(true));
 //! }
 //! // After the run (e.g. on a bench timer or app exit):
-//! //   world.resource::<PerfStats>().print_summary();
+//! //   world.resource::<EnginePerfStats>().print_summary();
 //! ```
 //!
-//! With `BenchProbe.enabled`, the game prints [`PerfStats::print_summary`]
+//! With `BenchProbe.enabled`, the game prints [`EnginePerfStats::print_summary`]
 //! (human-readable, includes the §3 budget reference) or writes
-//! [`PerfStats::csv_row`] under [`PerfStats::CSV_HEADER`] per sample.
+//! [`EnginePerfStats::csv_row`] under [`EnginePerfStats::CSV_HEADER`] per sample.
 //! The plugin itself stays silent, so headless tests and normal play
 //! are unaffected.
 //!
@@ -102,14 +102,25 @@ impl BenchProbe {
 /// window holds [`PERF_WINDOW`] entries, each new sample evicts the
 /// oldest, so statistics always describe the most recent 120 frames.
 /// Physics time and pair-eval counts are cumulative counters (use
-/// [`PerfStats::reset`] / [`PerfStats::reset_physics`] to restart a
+/// [`EnginePerfStats::reset`] / [`EnginePerfStats::reset_physics`] to restart a
 /// measurement run); per-frame pair-eval rates are derived at the
-/// moment [`PerfStats::record_frame`] is called.
+/// moment [`EnginePerfStats::record_frame`] is called.
+/// Backwards-compatible alias for [`EnginePerfStats`].
+///
+/// The engine type is named `EnginePerfStats` (not `PerfStats`) to
+/// avoid confusion with the demo's demo-local `perf_harness::PerfStats`
+/// (Wave 1 baseline harness, a separate type in `stellar-demo`). The
+/// two types are unrelated and live in different crates; the demo
+/// should migrate to this engine type when it adopts
+/// [`PerfStatsPlugin`], and this alias exists only so existing engine
+/// callers do not break. New code should use `EnginePerfStats`.
+pub type PerfStats = EnginePerfStats;
+
 #[derive(Resource, Clone, Debug)]
-pub struct PerfStats {
+pub struct EnginePerfStats {
     /// Retained frame deltas, oldest first. Bounded by [`PERF_WINDOW`].
     frame_times: VecDeque<Duration>,
-    /// Total frames recorded since [`PerfStats::reset`] (not evicted).
+    /// Total frames recorded since [`EnginePerfStats::reset`] (not evicted).
     pub frames_recorded: u64,
     /// Most recent frame delta, if any.
     pub last_frame_time: Option<Duration>,
@@ -121,7 +132,7 @@ pub struct PerfStats {
     pub last_physics_duration: Option<Duration>,
     /// Cumulative force-loop pair evaluations.
     pub pair_evals_total: u64,
-    /// Pair evaluations recorded since the last [`PerfStats::record_frame`].
+    /// Pair evaluations recorded since the last [`EnginePerfStats::record_frame`].
     pair_evals_since_reset: u64,
     /// Pair evaluations recorded in the most recent frame.
     pub pair_evals_last_frame: u64,
@@ -135,7 +146,7 @@ pub struct PerfStats {
     pub warp: f64,
 }
 
-impl Default for PerfStats {
+impl Default for EnginePerfStats {
     /// Default warp is 1.0 (real-time); all counters start empty.
     fn default() -> Self {
         Self {
@@ -156,7 +167,7 @@ impl Default for PerfStats {
     }
 }
 
-impl PerfStats {
+impl EnginePerfStats {
     /// Records one frame delta. Evicts the oldest sample once the
     /// window exceeds [`PERF_WINDOW`], and derives the pair-eval rate
     /// for the frame from the counter accumulated since the previous
@@ -187,7 +198,7 @@ impl PerfStats {
 
     /// Adds `count` force-loop pair evaluations to the cumulative
     /// total and to the current frame's pending count (consumed by
-    /// the next [`PerfStats::record_frame`]).
+    /// the next [`EnginePerfStats::record_frame`]).
     pub fn record_pair_evals(&mut self, count: u64) {
         self.pair_evals_total = self.pair_evals_total.saturating_add(count);
         self.pair_evals_since_reset = self.pair_evals_since_reset.saturating_add(count);
@@ -315,7 +326,7 @@ impl PerfStats {
                 .unwrap_or_else(|| "n/a".to_string())
         };
         format!(
-            "PerfStats: {}/{} frames in window ({} recorded), warp {}, bodies {}\n  \
+            "EnginePerfStats: {}/{} frames in window ({} recorded), warp {}, bodies {}\n  \
              frame: mean {}  p50 {}  p95 {}  max {}  (p95 budget <= {:.1} ms)\n  \
              physics: total {} over {} steps, mean/step {}  (step budget <= {:.1} ms at warp 1)\n  \
              force loop: {} pair-evals total, {} last frame, {:.0}/s\n  \
@@ -341,13 +352,13 @@ impl PerfStats {
         )
     }
 
-    /// Prints [`PerfStats::summary_string`] to stdout. Intended for
+    /// Prints [`EnginePerfStats::summary_string`] to stdout. Intended for
     /// `--bench` runs only; the plugin never calls this itself.
     pub fn print_summary(&self) {
         println!("{}", self.summary_string());
     }
 
-    /// CSV header for [`PerfStats::csv_row`].
+    /// CSV header for [`EnginePerfStats::csv_row`].
     pub const CSV_HEADER: &'static str = "frames_recorded,window,mean_ms,p50_ms,p95_ms,max_ms,physics_mean_ms,physics_steps,pair_evals_total,pair_evals_per_sec,substeps,body_count,warp";
 
     /// One CSV row of the current statistics (empty fields where a
@@ -380,9 +391,9 @@ impl PerfStats {
 ///
 /// The game calls [`PhysicsTimer::begin`] immediately before the
 /// substep loop and [`PhysicsTimer::end_into`] immediately after,
-/// passing the [`PerfStats`] resource. The timer also keeps its own
+/// passing the [`EnginePerfStats`] resource. The timer also keeps its own
 /// running total, so it can be used standalone in headless tests or
-/// by systems that flush to `PerfStats` on a different cadence.
+/// by systems that flush to `EnginePerfStats` on a different cadence.
 /// Calling `begin` while already running restarts the interval;
 /// calling `end` without a preceding `begin` returns
 /// [`Duration::ZERO`] and records nothing.
@@ -415,10 +426,10 @@ impl PhysicsTimer {
     }
 
     /// Ends the current interval and records it into `stats` via
-    /// [`PerfStats::record_physics`], returning the elapsed duration.
+    /// [`EnginePerfStats::record_physics`], returning the elapsed duration.
     /// If no interval is running, returns [`Duration::ZERO`] and
     /// records nothing into either the timer or `stats`.
-    pub fn end_into(&mut self, stats: &mut PerfStats) -> Duration {
+    pub fn end_into(&mut self, stats: &mut EnginePerfStats) -> Duration {
         if !self.is_running() {
             return Duration::ZERO;
         }
@@ -466,15 +477,15 @@ impl PhysicsTimer {
 }
 
 /// Update system: records the current [`Time`] delta into
-/// [`PerfStats`]. No-ops when no `Time` resource is present (e.g. a
+/// [`EnginePerfStats`]. No-ops when no `Time` resource is present (e.g. a
 /// bare `App` without `TimePlugin`).
-pub fn record_frame_time(time: Option<Res<Time>>, mut stats: ResMut<PerfStats>) {
+pub fn record_frame_time(time: Option<Res<Time>>, mut stats: ResMut<EnginePerfStats>) {
     if let Some(time) = time {
         stats.record_frame(time.delta());
     }
 }
 
-/// Plugin: inserts [`PerfStats`] and [`BenchProbe`] (disabled) and
+/// Plugin: inserts [`EnginePerfStats`] and [`BenchProbe`] (disabled) and
 /// records frame deltas every `Update`. The game feeds physics
 /// timings, pair-eval counts, body count and warp from its own
 /// systems; this plugin only observes frame time. It never prints
@@ -483,7 +494,7 @@ pub struct PerfStatsPlugin;
 
 impl Plugin for PerfStatsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<PerfStats>()
+        app.init_resource::<EnginePerfStats>()
             .init_resource::<BenchProbe>()
             .add_systems(Update, record_frame_time);
     }
@@ -499,7 +510,7 @@ mod tests {
 
     #[test]
     fn p95_nearest_rank_correct() {
-        let mut stats = PerfStats::default();
+        let mut stats = EnginePerfStats::default();
         // 1..=100 ms: p95 is the 95th smallest (rank ceil(0.95*100)=95),
         // p50 the 50th, max 100, mean 50.5 ms.
         for i in 1..=100u64 {
@@ -520,7 +531,7 @@ mod tests {
 
     #[test]
     fn p95_small_window_nearest_rank() {
-        let mut stats = PerfStats::default();
+        let mut stats = EnginePerfStats::default();
         for i in 1..=20u64 {
             stats.record_frame(ms(i));
         }
@@ -531,7 +542,7 @@ mod tests {
 
     #[test]
     fn empty_window_statistics_are_none() {
-        let stats = PerfStats::default();
+        let stats = EnginePerfStats::default();
         assert!(stats.is_empty());
         assert_eq!(stats.len(), 0);
         assert_eq!(stats.mean(), None);
@@ -544,7 +555,7 @@ mod tests {
 
     #[test]
     fn rolling_window_evicts_oldest() {
-        let mut stats = PerfStats::default();
+        let mut stats = EnginePerfStats::default();
         // 10 stale 999 ms frames, then 120 frames of 10 ms.
         for _ in 0..10 {
             stats.record_frame(ms(999));
@@ -559,7 +570,7 @@ mod tests {
         assert_eq!(stats.p95(), Some(ms(10)));
         assert_eq!(stats.mean(), Some(ms(10)));
         // Distinct sequence 1..=121: the 1 ms sample is evicted.
-        let mut seq = PerfStats::default();
+        let mut seq = EnginePerfStats::default();
         for i in 1..=121u64 {
             seq.record_frame(ms(i));
         }
@@ -570,7 +581,7 @@ mod tests {
 
     #[test]
     fn physics_time_accumulates() {
-        let mut stats = PerfStats::default();
+        let mut stats = EnginePerfStats::default();
         stats.record_physics(ms(2));
         stats.record_physics(ms(3));
         stats.record_physics(ms(5));
@@ -614,8 +625,8 @@ mod tests {
         assert_eq!(timer.last(), Some(second));
         assert_eq!(timer.mean(), Some((first + second) / 2));
 
-        // end_into forwards the interval to PerfStats.
-        let mut stats = PerfStats::default();
+        // end_into forwards the interval to EnginePerfStats.
+        let mut stats = EnginePerfStats::default();
         timer.begin();
         let forwarded = timer.end_into(&mut stats);
         assert_eq!(stats.physics_step_count, 1);
@@ -626,7 +637,7 @@ mod tests {
 
     #[test]
     fn pair_eval_rate_derived_per_frame() {
-        let mut stats = PerfStats::default();
+        let mut stats = EnginePerfStats::default();
         stats.record_pair_evals(1000);
         stats.record_pair_evals(500);
         stats.record_frame(Duration::from_millis(100));
@@ -642,7 +653,7 @@ mod tests {
 
     #[test]
     fn body_count_and_warp_context() {
-        let mut stats = PerfStats::default();
+        let mut stats = EnginePerfStats::default();
         assert_eq!(stats.body_count, 0);
         assert_eq!(stats.warp, 1.0);
         stats.set_body_count(254);
@@ -662,15 +673,25 @@ mod tests {
         assert!(!app.world().resource::<BenchProbe>().enabled);
         app.update();
         app.update();
-        let stats = app.world().resource::<PerfStats>();
+        let stats = app.world().resource::<EnginePerfStats>();
         assert_eq!(stats.frames_recorded, 2);
         assert_eq!(stats.len(), 2);
         assert!(stats.last_frame_time.is_some());
     }
 
     #[test]
+    fn perfstats_alias_is_engine_type() {
+        // `PerfStats` is only an alias for the engine resource; the
+        // demo-local `perf_harness::PerfStats` is a different type in
+        // a different crate and must not be conflated with this one.
+        let alias: PerfStats = EnginePerfStats::default();
+        let _: &EnginePerfStats = &alias;
+        assert!(alias.is_empty());
+    }
+
+    #[test]
     fn summary_and_csv_are_well_formed() {
-        let mut stats = PerfStats::default();
+        let mut stats = EnginePerfStats::default();
         assert!(stats.summary_string().contains("n/a"));
         stats.record_frame(ms(16));
         stats.record_physics(ms(2));
@@ -680,7 +701,7 @@ mod tests {
         let summary = stats.summary_string();
         assert!(summary.contains("16.000 ms"));
         assert!(summary.contains("254"));
-        let header_fields = PerfStats::CSV_HEADER.split(',').count();
+        let header_fields = EnginePerfStats::CSV_HEADER.split(',').count();
         assert_eq!(stats.csv_row().split(',').count(), header_fields);
         assert!(stats.csv_row().ends_with(",254,1"));
     }

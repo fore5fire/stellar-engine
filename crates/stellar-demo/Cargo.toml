@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 bevy.workspace = true
 stellar-engine = { path = "../stellar-engine" }
+stellar-scripting = { path = "../stellar-scripting" }
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true

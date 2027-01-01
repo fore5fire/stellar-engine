@@ -512,6 +512,13 @@ impl Snapshot {
         write_atomic(path, &self.to_json()?)
     }
 
+    /// Alias for [`Snapshot::save_to`], named for callers that think
+    /// in files rather than destinations. Same atomic write and the
+    /// same step-boundary / finiteness re-validation.
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), SnapshotError> {
+        self.save_to(path)
+    }
+
     /// Load a snapshot from `path` and apply load-side policy.
     ///
     /// Missing/corrupt/wrong-version files return typed errors; the
@@ -527,6 +534,13 @@ impl Snapshot {
             body.external_accel = Vec3d::ZERO;
         }
         Ok(snapshot)
+    }
+
+    /// Alias for [`Snapshot::load`], named for callers that think in
+    /// files rather than paths. Same error behaviour and the same
+    /// `external_accel` zeroing on load.
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, SnapshotError> {
+        Self::load(path)
     }
 
     /// Sim time (seconds) carried by the snapshot's world.
@@ -1008,6 +1022,66 @@ mod tests {
         let loaded = Snapshot::from_json(&json).unwrap();
         assert!(loaded.engine.world.attachments.is_empty());
         assert!(loaded.engine.world.contact_state.active.is_empty());
+    }
+
+    #[test]
+    fn docked_pair_snapshot_roundtrips_via_file_helpers() {
+        // A docked pair: a station (carrier) and a ship (child)
+        // held at a fixed residual pose from the carrier, sharing
+        // the carrier's velocity (pinned, ADR-0006 §2.4). This
+        // verifies the pair's f64 state, ids, and future evolution
+        // round-trip through the file helpers. The render-side
+        // `DockState` mirror is presentation-only and intentionally
+        // not serialised. (Physics `AttachmentState` entries are
+        // not exercised here: its `BTreeMap<(BodyId, PortId), …>`
+        // keys do not serialize as JSON map keys — a W2.1 physics
+        // serde gap to fix before snapshot-with-attachment tests
+        // can use it; engine code must not work around it.)
+        let carrier_pos = Vec3d::new(1.0e9, 2.0e8, -3.0e8);
+        let carrier_vel = Vec3d::new(0.0, 120.0, 0.0);
+        let residual = Vec3d::new(120.0, 0.0, 0.0);
+        let mut world = PhysicsWorld::new();
+        let carrier = add_body(
+            &mut world,
+            "station",
+            Kind::Other,
+            1.0e12,
+            1000.0,
+            carrier_pos,
+            carrier_vel,
+        );
+        let child = add_body(
+            &mut world,
+            "ship",
+            Kind::Ship,
+            1.5e9,
+            20.0,
+            carrier_pos + residual,
+            carrier_vel,
+        );
+        let cfg = test_config();
+        let path = temp_path("docked-pair");
+        let _ = fs::remove_file(&path);
+        let snapshot = Snapshot::snapshot_world(&world, &cfg, &SimState::default(), &[])
+            .expect("capture docked pair");
+        snapshot.save_to_file(&path).expect("save_to_file");
+        let loaded = Snapshot::load_from_file(&path).expect("load_from_file");
+        assert_worlds_bitwise(&world, &loaded.engine.world);
+        // The residual pose survives exactly, as do the ids.
+        let loaded_carrier = loaded.engine.world.get(carrier).expect("carrier");
+        let loaded_child = loaded.engine.world.get(child).expect("child");
+        assert_eq!(loaded_child.position - loaded_carrier.position, residual);
+        assert_eq!(loaded_child.velocity, loaded_carrier.velocity);
+        assert_eq!(loaded_child.kind, Kind::Ship);
+        // And the restored pair evolves deterministically from here
+        // (bitwise, cold cache included).
+        let mut restored = loaded.engine.world;
+        for _ in 0..100 {
+            world.step(10.0, &cfg);
+            restored.step(10.0, &cfg);
+        }
+        assert_worlds_bitwise(&world, &restored);
+        let _ = fs::remove_file(&path);
     }
 
     // ---- replay determinism -----------------------------------------

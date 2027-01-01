@@ -13,11 +13,17 @@
 //!   offsets and survive frame-origin re-centring.
 //!
 //! Meshes and materials are built **once** and cached in
-//! [`BodyVisualAssets`]: a single unit sphere (icosphere) shared by all
-//! round bodies, a dedicated unit octahedron marker for ships, and a
-//! small deterministic palette of [`StandardMaterial`]s per [`Kind`].
-//! Nothing is recreated per frame, and no asset is built per body — only
-//! per (kind, palette index).
+//! [`BodyVisualAssets`]: one unit icosphere per [`LodTier`] (ico(4)/
+//! ico(3)/ico(2)) shared by all round bodies, a dedicated unit
+//! octahedron marker for ships, and a small deterministic palette of
+//! [`StandardMaterial`]s per [`Kind`]. Nothing is recreated per frame,
+//! and no asset is built per body — only per (tier, kind) and
+//! (kind, palette index). Tier selection is presentation-only
+//! ([`super::lod`], ADR-0008 §3): the first `Camera3d`'s distance picks
+//! the tier through a hysteretic [`BodyLodStates`] tracker, and a
+//! `Mesh3d` handle is swapped only when the tier actually changes.
+//! Ships and stars are forced to T0; round bodies (asteroids included)
+//! may degrade to T2 when far. With no camera the fallback tier is T1.
 //!
 //! Scale: meshes are unit-radius; a body's `Transform.scale` is its
 //! collision radius in metres, except the ship, whose visual is scaled
@@ -36,11 +42,12 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
-use crate::physics::{Body, BodyId, Kind, PhysicsWorld};
+use crate::physics::{Body, BodyAttitude, BodyId, Kind, PhysicsWorld, Quatd, Vec3d as DVec3};
 use crate::render::frame_origin::FrameOrigin;
 use crate::render::lighting::{
     LightingPlatformCaps, LightingQuality, StarLightProfile, StarLightProfiles, resolve_preset,
 };
+use crate::render::lod::{LodTier, LodTracker, tier_from_distance};
 
 /// Resource wrapping the Bevy-free physics kernel for render systems.
 ///
@@ -75,10 +82,17 @@ pub struct BodyVisual {
 
 /// Cached meshes/materials for all body kinds. Built lazily on first
 /// reconcile; afterwards only read.
+///
+/// Sphere cache design: one shared unit-radius icosphere per
+/// [`LodTier`], indexed by [`BodyVisualAssets::tier_index`] (T0 →
+/// `sphere_meshes[0]` = ico(4), T1 → ico(3), T2 → ico(2)). All round
+/// kinds share the same three meshes; a tier change only swaps the
+/// visual's `Mesh3d` handle, never builds an asset. The ship ignores
+/// tiers and always uses `ship_mesh`.
 #[derive(Resource)]
 pub struct BodyVisualAssets {
-    /// Unit-radius icosphere shared by every round body.
-    pub sphere_mesh: Handle<Mesh>,
+    /// Unit-radius icospheres per [`LodTier`]: `[T0 ico(4), T1 ico(3), T2 ico(2)]`.
+    pub sphere_meshes: [Handle<Mesh>; 3],
     /// Unit octahedron used as the ship marker (scaled by `radius * 0.25`).
     pub ship_mesh: Handle<Mesh>,
     /// Per-kind material palettes in a fixed kind order, indexed by
@@ -91,6 +105,30 @@ pub struct BodyVisualAssets {
 }
 
 impl BodyVisualAssets {
+    /// Index into [`Self::sphere_meshes`] for `tier`.
+    pub const fn tier_index(tier: LodTier) -> usize {
+        match tier {
+            LodTier::T0 => 0,
+            LodTier::T1 => 1,
+            LodTier::T2 => 2,
+        }
+    }
+
+    /// Shared unit icosphere for `tier`.
+    pub fn sphere_mesh(&self, tier: LodTier) -> &Handle<Mesh> {
+        &self.sphere_meshes[Self::tier_index(tier)]
+    }
+
+    /// Cached mesh for a body of `kind` at `tier`: the ship octahedron
+    /// for ships (tier-independent), the per-tier icosphere otherwise.
+    pub fn mesh_for(&self, kind: Kind, tier: LodTier) -> &Handle<Mesh> {
+        if kind == Kind::Ship {
+            &self.ship_mesh
+        } else {
+            self.sphere_mesh(tier)
+        }
+    }
+
     pub fn palette(&self, kind: Kind) -> Option<&[Handle<StandardMaterial>]> {
         self.materials
             .iter()
@@ -98,6 +136,14 @@ impl BodyVisualAssets {
             .map(|(_, palette)| palette.as_slice())
     }
 }
+
+/// Per-body LOD state, keyed by [`BodyId`] via [`LodTracker`].
+///
+/// Presentation-only: tiers are recomputed from camera distance every
+/// frame and are never serialised or fed back into physics
+/// (ADR-0008 §3.1, §3.6). Initialised by [`BodyRenderPlugin`].
+#[derive(Resource, Default, Debug)]
+pub struct BodyLodStates(pub LodTracker);
 
 /// Deterministic palette slot for a body of `kind`, from its stable id.
 /// Pure function so tint assignment is stable across runs and testable.
@@ -327,18 +373,29 @@ fn build_octahedron_mesh() -> Mesh {
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
 }
 
+/// Unit-radius icosphere at `level` subdivisions (T0 = ico(4), T1 =
+/// ico(3), T2 = ico(2)). `Sphere::mesh().ico()` returns `Result` in
+/// 0.20; fall back to a UV sphere if a subdivision error ever occurred,
+/// rather than panicking in a runtime path.
+fn build_icosphere(meshes: &mut ResMut<Assets<Mesh>>, level: u32) -> Handle<Mesh> {
+    match Sphere::new(1.0).mesh().ico(level) {
+        Ok(mesh) => meshes.add(mesh),
+        Err(_) => meshes.add(Sphere::new(1.0).mesh().uv(32, 16)),
+    }
+}
+
 fn build_assets(
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
 ) -> BodyVisualAssets {
-    // Ico(4): 2560 faces — plenty for spheres viewed from distance, cheap
-    // to share. `Sphere::mesh().ico()` returns Result in 0.20; fall back
-    // to a UV sphere if a subdivision error ever occurred, rather than
-    // panicking in a runtime path.
-    let sphere_mesh = match Sphere::new(1.0).mesh().ico(4) {
-        Ok(mesh) => meshes.add(mesh),
-        Err(_) => meshes.add(Sphere::new(1.0).mesh().uv(32, 16)),
-    };
+    // Three shared tiers, built once: ico(4) = 2560 faces for close
+    // bodies, ico(3) = 1280 mid, ico(2) = 320 far. Every round body
+    // shares them; only the handle is swapped on a tier change.
+    let sphere_meshes = [
+        build_icosphere(meshes, LodTier::T0.ico_level()),
+        build_icosphere(meshes, LodTier::T1.ico_level()),
+        build_icosphere(meshes, LodTier::T2.ico_level()),
+    ];
     let ship_mesh = meshes.add(build_octahedron_mesh());
     let mut map = Vec::new();
     for kind in [
@@ -357,11 +414,105 @@ fn build_assets(
         map.push((kind, handles));
     }
     BodyVisualAssets {
-        sphere_mesh,
+        sphere_meshes,
         ship_mesh,
         materials: map,
         star_materials: std::collections::HashMap::new(),
     }
+}
+
+/// Viewport height assumed when converting angular diameter to pixels.
+/// Matches the 1080 px reference in `lod.rs` (the `tier_from_distance`
+/// ratios are its 60°-vFOV / 1080 px equivalents); no `Window` query is
+/// taken, so LOD works headlessly and under `MinimalPlugins`.
+const LOD_VIEWPORT_HEIGHT_PX: f32 = 1080.0;
+
+/// Owned snapshot of the first `Camera3d` needed for LOD, extracted once
+/// per system run so the camera query is not held while visuals iterate.
+#[derive(Clone, Copy)]
+enum CameraLodInfo {
+    Perspective { translation: Vec3, fov: f32 },
+    Orthographic { translation: Vec3 },
+}
+
+// `Without<BodyVisual>`: sync_body_transforms also mutably queries
+// `Transform` on BodyVisuals, so the camera query must be disjoint.
+fn first_camera(
+    cameras: &Query<(&Transform, &Projection), (With<Camera3d>, Without<BodyVisual>)>,
+) -> Option<CameraLodInfo> {
+    cameras.iter().next().map(|(transform, projection)| {
+        match projection {
+            Projection::Perspective(perspective) => CameraLodInfo::Perspective {
+                translation: transform.translation,
+                fov: perspective.fov,
+            },
+            // Custom projections have no known vFOV; use the
+            // distance-ratio fallback like orthographic cameras.
+            Projection::Orthographic(_) | Projection::Custom(_) => CameraLodInfo::Orthographic {
+                translation: transform.translation,
+            },
+        }
+    })
+}
+
+/// f64 visual radius matching [`visual_scale`]: full collision radius,
+/// except ships at `radius * 0.25`.
+fn visual_radius_f64(kind: Kind, radius_m: f64) -> f64 {
+    let radius = radius_m.max(1.0);
+    if kind == Kind::Ship {
+        radius * 0.25
+    } else {
+        radius
+    }
+}
+
+/// Resolve a body's LOD tier from the camera's f64 distance and record
+/// it in `tracker` (hysteresis lives in [`LodTracker`]).
+///
+/// Ships and stars are forced to T0 (ADR-0008 §3.2 / research §2.2:
+/// the ship is the focus; star discs are bloom-critical). With no
+/// camera the fallback is T1. Perspective cameras use the angular
+/// diameter from the f64 distance (camera local `Transform` promoted
+/// through `FrameOrigin` to barycentric, never an f32 distance);
+/// orthographic cameras fall back to the distance-ratio rule.
+fn observe_lod_tier(
+    tracker: &mut LodTracker,
+    kind: Kind,
+    id: BodyId,
+    radius_m: f64,
+    body_position: DVec3,
+    origin: &FrameOrigin,
+    camera: Option<CameraLodInfo>,
+) -> LodTier {
+    if matches!(kind, Kind::Ship | Kind::Star) {
+        tracker.force_tier(id, LodTier::T0);
+        return LodTier::T0;
+    }
+    let Some(camera) = camera else {
+        tracker.force_tier(id, LodTier::T1);
+        return LodTier::T1;
+    };
+    let translation = match camera {
+        CameraLodInfo::Perspective { translation, .. }
+        | CameraLodInfo::Orthographic { translation } => translation,
+    };
+    let camera_barycentric = origin.origin
+        + DVec3::new(
+            translation.x as f64,
+            translation.y as f64,
+            translation.z as f64,
+        );
+    let distance = (camera_barycentric - body_position).length();
+    let radius = visual_radius_f64(kind, radius_m);
+    match camera {
+        CameraLodInfo::Perspective { fov, .. } => {
+            tracker.update_from_distance(id, radius, distance, LOD_VIEWPORT_HEIGHT_PX, fov);
+        }
+        CameraLodInfo::Orthographic { .. } => {
+            tracker.force_tier(id, tier_from_distance(radius, distance));
+        }
+    }
+    tracker.tier(id).unwrap_or(LodTier::T1)
 }
 
 /// Spawns/despawns [`BodyVisual`] entities so the set matches `PhysicsState`.
@@ -379,6 +530,9 @@ pub fn reconcile_body_visuals(
     profiles: Option<Res<StarLightProfiles>>,
     quality: Option<Res<LightingQuality>>,
     caps: Option<Res<LightingPlatformCaps>>,
+    mut lod: ResMut<BodyLodStates>,
+    origin: Res<FrameOrigin>,
+    cameras: Query<(&Transform, &Projection), (With<Camera3d>, Without<BodyVisual>)>,
     visuals: Query<(Entity, &BodyVisual)>,
 ) {
     let Some(state) = state else { return };
@@ -390,6 +544,7 @@ pub fn reconcile_body_visuals(
         quality.map_or(LightingQuality::Medium, |q| *q),
         caps.map_or_else(LightingPlatformCaps::native, |c| *c),
     );
+    let camera = first_camera(&cameras);
     let existing: std::collections::HashSet<BodyId> = visuals.iter().map(|(_, v)| v.id).collect();
     for body in &state.world.bodies {
         if existing.contains(&body.id) {
@@ -421,11 +576,18 @@ pub fn reconcile_body_visuals(
                 .cloned()
         };
         let Some(material) = material else { continue };
-        let mesh = if body.kind == Kind::Ship {
-            assets.ship_mesh.clone()
-        } else {
-            assets.sphere_mesh.clone()
-        };
+        // Initial tier from the first camera's distance (T1 fallback
+        // with no camera); sync_body_transforms refines it per frame.
+        let tier = observe_lod_tier(
+            &mut lod.0,
+            body.kind,
+            body.id,
+            body.radius,
+            body.position,
+            &origin,
+            camera,
+        );
+        let mesh = assets.mesh_for(body.kind, tier).clone();
         let radius = body.radius.max(1.0) as f32;
         let mut entity = commands.spawn((
             BodyVisual {
@@ -453,6 +615,7 @@ pub fn reconcile_body_visuals(
     let live: std::collections::HashSet<BodyId> = state.world.bodies.iter().map(|b| b.id).collect();
     for (entity, visual) in &visuals {
         if !live.contains(&visual.id) {
+            lod.0.remove(visual.id);
             commands.entity(entity).despawn();
         }
     }
@@ -465,18 +628,86 @@ pub fn reconcile_body_visuals(
 /// Rotation is preserved — orientation animation is a game
 /// concern. Bodies that vanished keep their last transform until reconcile
 /// despawns them.
+///
+/// LOD: each visual's tier is re-observed from the first camera's
+/// f64 distance (T1 with no camera; ships/stars forced T0) through the
+/// hysteretic [`BodyLodStates`] tracker. The `Mesh3d` handle is swapped
+/// only when the resolved mesh differs from the current one, so a
+/// stable tier costs no asset churn — the cached per-tier meshes are
+/// never rebuilt here.
 pub fn sync_body_transforms(
     state: Option<Res<PhysicsState>>,
     origin: Res<FrameOrigin>,
-    mut query: Query<(&BodyVisual, &mut Transform)>,
+    assets: Option<Res<BodyVisualAssets>>,
+    mut lod: ResMut<BodyLodStates>,
+    cameras: Query<(&Transform, &Projection), (With<Camera3d>, Without<BodyVisual>)>,
+    mut query: Query<(&BodyVisual, &mut Transform, &mut Mesh3d)>,
 ) {
-    let Some(state) = state else { return };
-    for (visual, mut transform) in &mut query {
+    let (Some(state), Some(assets)) = (state, assets) else {
+        return;
+    };
+    let camera = first_camera(&cameras);
+    for (visual, mut transform, mut mesh) in &mut query {
         let Some(body) = state.body(visual.id) else {
             continue;
         };
         transform.translation = origin.to_local(body.position);
         transform.scale = Vec3::splat(visual_scale(visual.kind, body.radius));
+        // Axial rotation from the physics attitude side-table (identity
+        // when the body has no attitude entry). Ship attitude is applied
+        // afterwards by the demo's sync_ship_orientation.
+        transform.rotation = quat_from_quatd(state.world.attitude_of(visual.id).orientation);
+        let tier = observe_lod_tier(
+            &mut lod.0,
+            visual.kind,
+            visual.id,
+            body.radius,
+            body.position,
+            &origin,
+            camera,
+        );
+        let target = assets.mesh_for(visual.kind, tier);
+        if mesh.0 != *target {
+            mesh.0 = target.clone();
+        }
+    }
+}
+
+/// Converts a physics `Quatd` to Bevy's f32 `Quat`, component-wise.
+pub fn quat_from_quatd(q: Quatd) -> Quat {
+    Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32)
+}
+
+/// Deterministic spin period (seconds, 4-24 h) for a body, derived from
+/// its stable id via a splitmix64-style hash. Pure function of the id, so
+/// seeding is reproducible across runs.
+pub fn seeded_spin_period_s(id: BodyId) -> f64 {
+    let mut h = id.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    // 4 h .. 24 h
+    14_400.0 + (h % 72_001) as f64
+}
+
+/// Seeds prograde (+Y) axial spin for every Planet and Moon in `world`.
+/// Existing orientations are preserved (only the spin rate is set);
+/// re-seeding is idempotent. Stars, ships, dwarfs and small bodies are
+/// left untouched (dwarf rotation is a later refinement).
+pub fn seed_planet_attitudes(world: &mut PhysicsWorld) {
+    for body in world.bodies.clone() {
+        if !matches!(body.kind, Kind::Planet | Kind::Moon) {
+            continue;
+        }
+        let omega = std::f64::consts::TAU / seeded_spin_period_s(body.id);
+        let existing = world.attitude_of(body.id);
+        world.set_attitude(
+            body.id,
+            BodyAttitude {
+                orientation: existing.orientation,
+                angular_velocity: DVec3::new(0.0, omega, 0.0),
+            },
+        );
     }
 }
 
@@ -505,6 +736,7 @@ impl Plugin for BodyRenderPlugin {
             app.init_asset::<StandardMaterial>();
         }
         app.init_resource::<FrameOrigin>()
+            .init_resource::<BodyLodStates>()
             .add_systems(Update, reconcile_body_visuals)
             .add_systems(Update, sync_body_transforms.after(reconcile_body_visuals));
     }
@@ -705,6 +937,204 @@ mod tests {
         }
     }
 
+    fn body_at(kind: Kind, radius: f64, position: DVec3) -> Body {
+        let mut b = Body::new(BodyId(0), "test", kind, 1.0e24, radius);
+        b.position = position;
+        b
+    }
+
+    /// App with a perspective camera (60° vFOV) at `camera_pos` (local).
+    fn make_app_with_camera(bodies: Vec<Body>, camera_pos: Vec3) -> App {
+        let mut app = make_app(bodies);
+        app.world_mut().spawn((
+            Camera3d::default(),
+            Projection::Perspective(PerspectiveProjection {
+                near: 0.1,
+                far: 1.0e11,
+                fov: std::f32::consts::FRAC_PI_3,
+                ..default()
+            }),
+            Transform::from_translation(camera_pos),
+        ));
+        app
+    }
+
+    fn mesh_id_for(app: &mut App, kind: Kind) -> bevy::asset::AssetId<Mesh> {
+        app.world_mut()
+            .query_filtered::<(&BodyVisual, &Mesh3d), With<BodyVisual>>()
+            .iter(app.world())
+            .find(|(visual, _)| visual.kind == kind)
+            .map(|(_, mesh)| mesh.0.id())
+            .expect("visual for kind")
+    }
+
+    #[test]
+    fn lod_tier_from_synthetic_camera_distance() {
+        // Planet R = 2.4e5 m, 60° / 1080 px: 1.24e6 m ≈ 400 px (T0),
+        // 5e6 m ≈ 99 px (T1), 5e7 m ≈ 10 px (T2).
+        for (distance, tier) in [
+            (1.24e6, LodTier::T0),
+            (5.0e6, LodTier::T1),
+            (5.0e7, LodTier::T2),
+        ] {
+            let mut app = make_app_with_camera(
+                vec![body_at(Kind::Planet, 2.4e5, DVec3::new(distance, 0.0, 0.0))],
+                Vec3::ZERO,
+            );
+            app.update();
+            app.update();
+            let expected = app
+                .world()
+                .resource::<BodyVisualAssets>()
+                .sphere_mesh(tier)
+                .id();
+            assert_eq!(
+                mesh_id_for(&mut app, Kind::Planet),
+                expected,
+                "distance {distance} should select {tier:?}"
+            );
+            // BodyId(0) in the helper auto-allocates to BodyId(1).
+            assert_eq!(
+                app.world().resource::<BodyLodStates>().0.tier(BodyId(1)),
+                Some(tier)
+            );
+        }
+    }
+
+    #[test]
+    fn lod_no_camera_falls_back_to_t1() {
+        let mut app = make_app(vec![body_at(
+            Kind::Planet,
+            2.4e5,
+            DVec3::new(1.0e9, 0.0, 0.0),
+        )]);
+        app.update();
+        app.update();
+        let expected = app
+            .world()
+            .resource::<BodyVisualAssets>()
+            .sphere_mesh(LodTier::T1)
+            .id();
+        assert_eq!(mesh_id_for(&mut app, Kind::Planet), expected);
+    }
+
+    #[test]
+    fn lod_ship_and_star_forced_t0_at_any_distance() {
+        // Ship/star far beyond any T0 threshold (9e8 m); an asteroid
+        // at the same distance is free to degrade to T2.
+        let mut ship = body_at(Kind::Ship, 20.0, DVec3::new(9.0e8, 0.0, 0.0));
+        ship.id = BodyId(1);
+        let mut star = body_at(Kind::Star, 6.0e6, DVec3::new(0.0, 9.0e8, 0.0));
+        star.id = BodyId(2);
+        let mut asteroid = body_at(Kind::Asteroid, 1.0e3, DVec3::new(0.0, 0.0, 9.0e8));
+        asteroid.id = BodyId(3);
+        let mut app = make_app_with_camera(vec![ship, star, asteroid], Vec3::ZERO);
+        app.update();
+        app.update();
+        let (ship_mesh, star_mesh, asteroid_mesh) = {
+            let assets = app.world().resource::<BodyVisualAssets>();
+            (
+                assets.ship_mesh.id(),
+                assets.sphere_mesh(LodTier::T0).id(),
+                assets.sphere_mesh(LodTier::T2).id(),
+            )
+        };
+        assert_eq!(
+            mesh_id_for(&mut app, Kind::Ship),
+            ship_mesh,
+            "ship must use its octahedron marker"
+        );
+        assert_eq!(
+            mesh_id_for(&mut app, Kind::Star),
+            star_mesh,
+            "star must stay on ico(4)"
+        );
+        assert_eq!(
+            mesh_id_for(&mut app, Kind::Asteroid),
+            asteroid_mesh,
+            "asteroid may degrade to ico(2)"
+        );
+        let lod = &app.world().resource::<BodyLodStates>().0;
+        assert_eq!(lod.tier(BodyId(1)), Some(LodTier::T0));
+        assert_eq!(lod.tier(BodyId(2)), Some(LodTier::T0));
+        assert_eq!(lod.tier(BodyId(3)), Some(LodTier::T2));
+    }
+
+    #[test]
+    fn lod_forced_tiers_tracked_per_body_id() {
+        // Distinct ids: ship/star forced T0, planet by distance.
+        let mut ship = body_at(Kind::Ship, 20.0, DVec3::new(9.0e8, 0.0, 0.0));
+        ship.id = BodyId(1);
+        let mut star = body_at(Kind::Star, 6.0e6, DVec3::new(0.0, 9.0e8, 0.0));
+        star.id = BodyId(2);
+        let mut planet = body_at(Kind::Planet, 2.4e5, DVec3::new(5.0e6, 0.0, 0.0));
+        planet.id = BodyId(3);
+        let mut app = make_app_with_camera(vec![ship, star, planet], Vec3::ZERO);
+        app.update();
+        app.update();
+        let lod = &app.world().resource::<BodyLodStates>().0;
+        assert_eq!(lod.tier(BodyId(1)), Some(LodTier::T0));
+        assert_eq!(lod.tier(BodyId(2)), Some(LodTier::T0));
+        assert_eq!(lod.tier(BodyId(3)), Some(LodTier::T1));
+    }
+
+    #[test]
+    fn lod_no_mesh_rebuild_when_tier_unchanged() {
+        let mut app = make_app_with_camera(
+            vec![body_at(Kind::Planet, 2.4e5, DVec3::new(5.0e6, 0.0, 0.0))],
+            Vec3::ZERO,
+        );
+        app.update();
+        app.update();
+        // Cache built once: 3 sphere tiers + 1 ship octahedron.
+        let added = app.world().resource::<Assets<Mesh>>().len();
+        assert_eq!(added, 4, "exactly the cached meshes should exist");
+        let before = mesh_id_for(&mut app, Kind::Planet);
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(mesh_id_for(&mut app, Kind::Planet), before);
+        assert_eq!(
+            app.world().resource::<Assets<Mesh>>().len(),
+            4,
+            "stable tier must not add mesh assets"
+        );
+        // Tier change swaps the handle but still builds nothing new.
+        let camera_entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<Camera3d>>()
+            .iter(app.world())
+            .next()
+            .expect("camera entity");
+        app.world_mut()
+            .get_mut::<Transform>(camera_entity)
+            .expect("camera transform")
+            .translation = Vec3::new(5.0e7, 0.0, 0.0);
+        app.update();
+        let expected = app
+            .world()
+            .resource::<BodyVisualAssets>()
+            .sphere_mesh(LodTier::T2)
+            .id();
+        assert_eq!(
+            mesh_id_for(&mut app, Kind::Planet),
+            expected,
+            "far camera should downgrade to ico(2)"
+        );
+        assert_eq!(
+            app.world().resource::<Assets<Mesh>>().len(),
+            4,
+            "tier change must reuse the cached T2 mesh"
+        );
+    }
+
+    #[test]
+    fn visual_radius_f64_ship_is_quarter() {
+        assert_eq!(visual_radius_f64(Kind::Ship, 20.0), 5.0);
+        assert_eq!(visual_radius_f64(Kind::Planet, 2.4e5), 2.4e5);
+        assert_eq!(visual_radius_f64(Kind::Star, 0.0), 1.0);
+    }
+
     #[test]
     fn headless_recenter_moves_transforms() {
         let mut app = make_app(vec![body(Kind::Planet, 1_000.0)]);
@@ -722,5 +1152,154 @@ mod tests {
             .map(|t| t.translation)
             .collect();
         assert_eq!(transforms, vec![Vec3::ZERO]);
+    }
+
+    fn make_app_with_attitude(body: Body, attitude: BodyAttitude) -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(BodyRenderPlugin);
+        let mut world = PhysicsWorld::new();
+        let id = world.add(body);
+        world.set_attitude(id, attitude);
+        app.insert_resource(PhysicsState::new(world));
+        app
+    }
+
+    fn only_rotation(app: &mut App) -> Quat {
+        app.world_mut()
+            .query_filtered::<&Transform, With<BodyVisual>>()
+            .iter(app.world())
+            .next()
+            .expect("one body visual")
+            .rotation
+    }
+
+    #[test]
+    fn quat_from_quatd_converts_componentwise() {
+        assert_eq!(
+            quat_from_quatd(Quatd::from_xyzw(0.5, -0.5, 0.25, 0.75)),
+            Quat::from_xyzw(0.5, -0.5, 0.25, 0.75)
+        );
+        assert_eq!(quat_from_quatd(Quatd::IDENTITY), Quat::IDENTITY);
+    }
+
+    #[test]
+    fn sync_body_transforms_applies_attitude_rotation() {
+        let mut app = make_app_with_attitude(
+            body(Kind::Planet, 100_000.0),
+            BodyAttitude {
+                orientation: Quatd::from_axis_angle(DVec3::Y, std::f64::consts::FRAC_PI_2),
+                angular_velocity: DVec3::new(0.0, 1.0, 0.0),
+            },
+        );
+        app.update();
+        app.update();
+        let rotation = only_rotation(&mut app);
+        // 90° about +Y sends the prime meridian (+Z) to +X.
+        assert!(
+            (rotation * Vec3::Z - Vec3::X).length() < 1e-5,
+            "rotation must come from the attitude: {rotation:?}"
+        );
+        assert_ne!(rotation, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn sync_body_transforms_identity_rotation_when_no_attitude() {
+        let mut app = make_app(vec![body(Kind::Planet, 100_000.0)]);
+        app.update();
+        app.update();
+        assert_eq!(only_rotation(&mut app), Quat::IDENTITY);
+    }
+
+    fn seeded_world() -> PhysicsWorld {
+        let mut world = PhysicsWorld::new();
+        for (id, kind) in [
+            (1, Kind::Planet),
+            (2, Kind::Moon),
+            (3, Kind::Star),
+            (4, Kind::Ship),
+            (5, Kind::DwarfPlanet),
+        ] {
+            world.add(Body::new(BodyId(id), "test", kind, 1.0e24, 1.0e5));
+        }
+        world
+    }
+
+    fn assert_seeded_omega_in_range(attitude: &BodyAttitude) {
+        assert_eq!(attitude.angular_velocity.x, 0.0);
+        assert_eq!(attitude.angular_velocity.z, 0.0);
+        assert!(
+            attitude.angular_velocity.y > 0.0,
+            "spin must be prograde (+Y)"
+        );
+        let period = std::f64::consts::TAU / attitude.angular_velocity.y;
+        assert!(
+            (4.0 * 3600.0..=24.0 * 3600.0).contains(&period),
+            "period {period}s outside 4-24 h"
+        );
+    }
+
+    #[test]
+    fn seed_planet_attitudes_deterministic_and_in_range() {
+        let mut first = seeded_world();
+        seed_planet_attitudes(&mut first);
+        let mut second = seeded_world();
+        seed_planet_attitudes(&mut second);
+        assert_eq!(
+            first.attitudes, second.attitudes,
+            "seeding must be deterministic"
+        );
+        assert_eq!(first.attitudes.len(), 2, "only Planet and Moon are seeded");
+        for id in [BodyId(1), BodyId(2)] {
+            let attitude = first.attitude_of(id);
+            assert_eq!(attitude.orientation, Quatd::IDENTITY);
+            assert_seeded_omega_in_range(attitude);
+        }
+        for id in [BodyId(3), BodyId(4), BodyId(5)] {
+            assert!(
+                !first.attitudes.contains_key(&id),
+                "{id:?} must not be seeded"
+            );
+        }
+        // Re-seeding the same world changes nothing.
+        seed_planet_attitudes(&mut first);
+        assert_eq!(first.attitudes, second.attitudes);
+    }
+
+    #[test]
+    fn seed_planet_attitudes_preserves_existing_orientation() {
+        let mut world = seeded_world();
+        let orientation = Quatd::from_axis_angle(DVec3::Y, 1.3);
+        world.set_attitude(
+            BodyId(1),
+            BodyAttitude {
+                orientation,
+                angular_velocity: DVec3::ZERO,
+            },
+        );
+        seed_planet_attitudes(&mut world);
+        let attitude = world.attitude_of(BodyId(1));
+        assert_eq!(attitude.orientation, orientation);
+        assert_seeded_omega_in_range(attitude);
+    }
+
+    #[test]
+    fn seed_planet_attitudes_covers_many_ids_in_range() {
+        let mut world = PhysicsWorld::new();
+        for id in 1..=64u64 {
+            world.add(Body::new(BodyId(id), "test", Kind::Planet, 1.0e24, 1.0e5));
+        }
+        seed_planet_attitudes(&mut world);
+        assert_eq!(world.attitudes.len(), 64);
+        for id in 1..=64u64 {
+            assert_seeded_omega_in_range(world.attitude_of(BodyId(id)));
+            let round_tripped =
+                std::f64::consts::TAU / world.attitude_of(BodyId(id)).angular_velocity.y;
+            assert!(
+                (round_tripped - seeded_spin_period_s(BodyId(id))).abs() < 1.0e-6,
+                "period round-trip drifted for id {id}: {round_tripped} vs {}",
+                seeded_spin_period_s(BodyId(id))
+            );
+        }
     }
 }

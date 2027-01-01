@@ -31,6 +31,34 @@ const BINARY_PERIOD_S: f64 = 2.0 * 3600.0;
 pub const MIN_GRAVITATING_MASS: f64 = 1.0e9;
 
 // ---------------------------------------------------------------------------
+// Asteroid-belt distribution (docs/research/belts.md): truncated-Gaussian
+// radial profile, Rayleigh eccentricity / inclination with a uniform node,
+// and a q = 3.5 power-law size distribution. Physical masses are derived
+// from radius via `mass_from_radius`, never drawn independently.
+// ---------------------------------------------------------------------------
+
+const BELT_COUNT: usize = 200;
+const BELT_A_MIN: f64 = 4.20e8;
+const BELT_A_MAX: f64 = 4.60e8;
+const BELT_A_PEAK: f64 = 4.42e8;
+const BELT_SIGMA_A: f64 = 1.2e7;
+const BELT_SIGMA_E: f64 = 0.011;
+const BELT_E_MAX: f64 = 0.03;
+const BELT_SIGMA_I_DEG: f64 = 1.6;
+const BELT_I_MAX_DEG: f64 = 6.0;
+/// Containment (belts.md §2.2): periapsis above Ondine's apastron
+/// (3.99e8 m) + 0.5 mutual Hill radius, apastron below Corvina's
+/// periapsis (4.704e8 m) - 0.5 mutual Hill radius. Enforced by
+/// rejection, never by clipping.
+const BELT_PERIAPSIS_MIN: f64 = 4.10e8;
+const BELT_APOAPSIS_MAX: f64 = 4.69e8;
+const BELT_R_MIN: f64 = 1.5e3;
+const BELT_R_MAX: f64 = 6.0e3;
+const BELT_SIZE_POWER_LAW_Q: f64 = 3.5;
+const BELT_DENSITY_MIN: f64 = 1200.0;
+const BELT_DENSITY_MAX: f64 = 2000.0;
+
+// ---------------------------------------------------------------------------
 // Deterministic RNG: xorshift64* (no external crates).
 // ---------------------------------------------------------------------------
 
@@ -67,8 +95,44 @@ impl Rng {
     }
 
     /// Log-uniform in [lo, hi].
+    #[allow(dead_code)] // Kept for future log-uniform draws; belt sizes are power-law now.
     fn range_log(&mut self, lo: f64, hi: f64) -> f64 {
         (lo.ln() + (hi.ln() - lo.ln()) * self.next_f64()).exp()
+    }
+
+    /// Rayleigh-distributed value with parameter `sigma`
+    /// (belts.md §4): `x = sigma * sqrt(-2 ln u)`, `u ~ U(0, 1]`.
+    /// Using `1 - next_f64()` keeps `u` in (0, 1], so `ln u` is finite
+    /// and the result is finite even when `next_f64()` returns 0.
+    fn rayleigh(&mut self, sigma: f64) -> f64 {
+        let u = 1.0 - self.next_f64();
+        sigma * (-2.0 * u.ln()).sqrt()
+    }
+
+    /// Truncated Gaussian on `[lo, hi]` by rejection sampling from a
+    /// uniform proposal (belts.md §2.2): a candidate is accepted with
+    /// probability `exp(-(x - mean)^2 / (2 sigma^2))`. Rejection, not
+    /// clipping, so no mass piles up at either bound. Acceptance is
+    /// >= ~0.19 on the belt band, so this terminates quickly.
+    fn truncated_gaussian(&mut self, mean: f64, sigma: f64, lo: f64, hi: f64) -> f64 {
+        loop {
+            let candidate = self.range(lo, hi);
+            let accept_prob = (-(candidate - mean).powi(2) / (2.0 * sigma * sigma)).exp();
+            if self.next_f64() < accept_prob {
+                return candidate;
+            }
+        }
+    }
+
+    /// Power-law distributed value on `[r_min, r_max]` with differential
+    /// exponent `q` (belts.md §3.1), by inverse CDF:
+    /// `r = [r_min^(1-q) + u (r_max^(1-q) - r_min^(1-q))]^(1/(1-q))`.
+    fn power_law(&mut self, r_min: f64, r_max: f64, q: f64) -> f64 {
+        debug_assert!(q != 1.0, "power_law inverse CDF requires q != 1");
+        let exponent = 1.0 / (1.0 - q);
+        let lo = r_min.powf(1.0 - q);
+        let hi = r_max.powf(1.0 - q);
+        (lo + self.next_f64() * (hi - lo)).powf(exponent)
     }
 }
 
@@ -84,6 +148,23 @@ impl Rng {
 /// anomaly is solved by Newton iteration (5 passes, starting from M).
 /// Returns `(position, velocity)`.
 fn keplerian_to_state(mu: f64, a: f64, e: f64, incl: f64, mean_anomaly: f64) -> (Vec3d, Vec3d) {
+    keplerian_to_state_with_node(mu, a, e, incl, 0.0, mean_anomaly)
+}
+
+/// Like [`keplerian_to_state`], but the orbital plane is additionally
+/// rotated by the longitude of the ascending node `node` (Omega) about
+/// the z-axis. `node == 0` reproduces the old x-axis node line exactly,
+/// so all pre-existing callers keep their states. The belt needs a
+/// varying node (belts.md §4.1): with Omega = 0 every orbit shares one
+/// node line and the belt is a single tilted ring, not a torus.
+fn keplerian_to_state_with_node(
+    mu: f64,
+    a: f64,
+    e: f64,
+    incl: f64,
+    node: f64,
+    mean_anomaly: f64,
+) -> (Vec3d, Vec3d) {
     // Solve Kepler's equation M = E - e*sin(E).
     let mut eccentric_anomaly = mean_anomaly;
     for _ in 0..5 {
@@ -103,11 +184,23 @@ fn keplerian_to_state(mu: f64, a: f64, e: f64, incl: f64, mean_anomaly: f64) -> 
     let scale = (mu * a).sqrt() / r;
     let (vel_x, vel_y) = (-scale * sin_e, scale * sqrt_1me2 * cos_e);
 
-    // Rotate by inclination about the x-axis (node line).
+    // Rotate by inclination about the x-axis (the node line), then by
+    // the node longitude about z.
     let (cos_i, sin_i) = (incl.cos(), incl.sin());
+    let (pos_x, pos_y, pos_z) = (pos_x, pos_y * cos_i, pos_y * sin_i);
+    let (vel_x, vel_y, vel_z) = (vel_x, vel_y * cos_i, vel_y * sin_i);
+    let (cos_o, sin_o) = (node.cos(), node.sin());
     (
-        Vec3d::new(pos_x, pos_y * cos_i, pos_y * sin_i),
-        Vec3d::new(vel_x, vel_y * cos_i, vel_y * sin_i),
+        Vec3d::new(
+            pos_x * cos_o - pos_y * sin_o,
+            pos_x * sin_o + pos_y * cos_o,
+            pos_z,
+        ),
+        Vec3d::new(
+            vel_x * cos_o - vel_y * sin_o,
+            vel_x * sin_o + vel_y * cos_o,
+            vel_z,
+        ),
     )
 }
 
@@ -333,16 +426,55 @@ pub fn build_pocket_system() -> PhysicsWorld {
     }
 
     // -- Asteroid belt between the 2nd and 3rd planets (Ondine apastron
-    //    3.99e8 m, Corvina periapsis 4.70e8 m): periapsis >= 4.18e8 m and
-    //    apastron <= 4.69e8 m, so belt orbits never cross either planet.
-    for i in 0..200 {
-        let a = rng.range(4.20e8, 4.60e8);
-        let e = rng.range(0.005, 0.02);
-        let incl = rng.range(-4.0, 4.0).to_radians();
-        let phase = rng.range(0.0, 2.0 * PI);
-        let (pos, vel) = keplerian_to_state(G * m_stars, a, e, incl, phase);
-        let radius = rng.range(1.5e3, 6.0e3);
-        let mass = rng.range_log(MIN_GRAVITATING_MASS, 1.0e12);
+    //    3.99e8 m, Corvina periapsis 4.70e8 m), per docs/research/belts.md:
+    //    truncated-Gaussian `a` peaked at BELT_A_PEAK, Rayleigh `e` and
+    //    unsigned `i` with a uniform node, q = 3.5 power-law radii, and
+    //    masses derived from radius. Containment (periapsis above
+    //    BELT_PERIAPSIS_MIN, apastron below BELT_APOAPSIS_MAX, e <=
+    //    BELT_E_MAX) is enforced by rejection, never by clipping.
+    //
+    //    A dedicated RNG stream (seed derived from SEED, belts.md §7
+    //    sub-seed rule) keeps the planet/moon/dwarf/comet draws on the
+    //    main stream bit-identical to before this upgrade: the belt is
+    //    the only population whose draw count changed, and isolating it
+    //    means that change cannot perturb any other body.
+    let mut belt_rng = Rng::new(SEED ^ 0x9E37_79B9_7F4A_7C15);
+    for i in 0..BELT_COUNT {
+        // Draw order per belts.md §7: a, e, i, Omega, phase, radius, rho.
+        // `a` and `e` are rejection-sampled jointly for containment:
+        // redraw `e` (up to 100 tries) for a given `a`, then redraw `a`.
+        let (a, e) = {
+            let mut accepted = None;
+            for _ in 0..10_000 {
+                let a_candidate =
+                    belt_rng.truncated_gaussian(BELT_A_PEAK, BELT_SIGMA_A, BELT_A_MIN, BELT_A_MAX);
+                for _ in 0..100 {
+                    let e_candidate = belt_rng.rayleigh(BELT_SIGMA_E);
+                    if e_candidate <= BELT_E_MAX
+                        && a_candidate * (1.0 - e_candidate) > BELT_PERIAPSIS_MIN
+                        && a_candidate * (1.0 + e_candidate) < BELT_APOAPSIS_MAX
+                    {
+                        accepted = Some((a_candidate, e_candidate));
+                        break;
+                    }
+                }
+                if accepted.is_some() {
+                    break;
+                }
+            }
+            accepted.expect("belt a/e rejection sampling failed to converge")
+        };
+        let incl = loop {
+            let candidate = belt_rng.rayleigh(BELT_SIGMA_I_DEG.to_radians());
+            if candidate <= BELT_I_MAX_DEG.to_radians() {
+                break candidate;
+            }
+        };
+        let node = belt_rng.range(0.0, 2.0 * PI);
+        let phase = belt_rng.range(0.0, 2.0 * PI);
+        let (pos, vel) = keplerian_to_state_with_node(G * m_stars, a, e, incl, node, phase);
+        let radius = belt_rng.power_law(BELT_R_MIN, BELT_R_MAX, BELT_SIZE_POWER_LAW_Q);
+        let mass = mass_from_radius(radius, belt_rng.range(BELT_DENSITY_MIN, BELT_DENSITY_MAX));
         world.add(make_body(
             &format!("Asteroid {:03}", i + 1),
             Kind::Asteroid,
@@ -909,15 +1041,18 @@ mod tests {
         let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
         for body in world.bodies.iter().filter(|b| b.kind == Kind::Asteroid) {
             let a = semi_major_axis_from_state(body, m_stars);
+            // Tolerance: the system is recentred on the COM at spawn, so
+            // vis-viva recovery from the origin is off by ~0.02%.
             assert!(
-                (4.2e8..=4.6e8).contains(&a),
+                (4.19e8..=4.61e8).contains(&a),
                 "{} semi-major axis {a:.3e} outside belt 4.2-4.6e8 m",
                 body.name
             );
-            // Belt eccentricity is built <= 0.02, keeping periapsis
-            // above Ondine's apastron (3.99e8 m) and apastron below
-            // Corvina's periapsis (4.70e8 m); assert those separations
-            // directly from the recovered orbit.
+            // Belt eccentricity is Rayleigh (sigma 0.011) capped at
+            // 0.03 by rejection, keeping periapsis above Ondine's
+            // apastron (3.99e8 m) and apastron below Corvina's
+            // periapsis (4.70e8 m); assert those separations directly
+            // from the recovered orbit.
             let r = body.position.length();
             let h = body.position.cross(body.velocity).length();
             let energy = 0.5 * body.velocity.length_squared() - G * m_stars / r;
@@ -943,6 +1078,172 @@ mod tests {
                 body.mass
             );
         }
+    }
+
+    /// Recover (a, e) from a body's (r, v) about the stellar barycentre
+    /// via vis-viva and the energy/angular-momentum eccentricity formula.
+    fn recovered_orbit(body: &Body, central_mass: f64) -> (f64, f64) {
+        let r = body.position.length();
+        let a = semi_major_axis_from_state(body, central_mass);
+        let h = body.position.cross(body.velocity).length();
+        let energy = 0.5 * body.velocity.length_squared() - G * central_mass / r;
+        let e2 = 1.0 + 2.0 * energy * h * h / (G * central_mass).powi(2);
+        (a, e2.max(0.0).sqrt())
+    }
+
+    /// Distribution sanity for the belts.md model at seed 42
+    /// (deterministic, so fixed tolerances are exact checks, not
+    /// sampling luck): mean `a` within 5% of the Gaussian peak, every
+    /// body inside the belt band / containment bounds, every mass at
+    /// or above the gravitating threshold, radii in the physical band,
+    /// masses density-derived, and Rayleigh `e`/`i` means near their
+    /// theoretical values (sigma_e * sqrt(pi/2), sigma_i * sqrt(pi/2)).
+    #[test]
+    fn belt_distribution_matches_research_model() {
+        let world = build_pocket_system();
+        let stars: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Star)
+            .collect();
+        let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
+        let asteroids: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Asteroid)
+            .collect();
+        assert_eq!(asteroids.len(), BELT_COUNT);
+
+        let mut sum_a = 0.0;
+        let mut sum_e = 0.0;
+        let mut radii: Vec<f64> = Vec::with_capacity(asteroids.len());
+        for body in &asteroids {
+            let (a, e) = recovered_orbit(body, m_stars);
+            assert!(
+                // 0.1% slack: COM recentring shifts vis-viva recovery.
+                (BELT_A_MIN * 0.999..=BELT_A_MAX * 1.001).contains(&a),
+                "{} semi-major axis {a:.3e} outside belt bounds [{BELT_A_MIN:.3e}, {BELT_A_MAX:.3e}] m",
+                body.name
+            );
+            assert!(
+                a * (1.0 - e) > BELT_PERIAPSIS_MIN,
+                "{} periapsis {:.3e} <= containment floor {:.3e} m",
+                body.name,
+                a * (1.0 - e),
+                BELT_PERIAPSIS_MIN
+            );
+            assert!(
+                a * (1.0 + e) < BELT_APOAPSIS_MAX,
+                "{} apastron {:.3e} >= containment ceiling {:.3e} m",
+                body.name,
+                a * (1.0 + e),
+                BELT_APOAPSIS_MAX
+            );
+            // 0.001 slack: COM recentring shifts state-derived e slightly.
+            assert!(
+                e <= BELT_E_MAX + 0.001,
+                "{} eccentricity {e:.4} above cap {BELT_E_MAX}",
+                body.name
+            );
+            assert!(
+                body.mass >= MIN_GRAVITATING_MASS,
+                "{} mass {:.3e} < threshold {MIN_GRAVITATING_MASS:.3e} kg",
+                body.name,
+                body.mass
+            );
+            assert!(
+                (BELT_R_MIN..=BELT_R_MAX).contains(&body.radius),
+                "{} radius {} m outside physical band [{BELT_R_MIN}, {BELT_R_MAX}] m",
+                body.name,
+                body.radius
+            );
+            // Mass must be density-derived (mass_from_radius, rho in
+            // [1200, 2000] kg/m^3); the floor never binds at r >= 1.5 km,
+            // so the implied density must lie in that range.
+            let implied_rho = body.mass / (4.0 / 3.0 * PI * body.radius.powi(3));
+            assert!(
+                (BELT_DENSITY_MIN..=BELT_DENSITY_MAX).contains(&implied_rho),
+                "{} implied density {implied_rho:.1} kg/m^3 outside [{BELT_DENSITY_MIN}, {BELT_DENSITY_MAX}]",
+                body.name
+            );
+            sum_a += a;
+            sum_e += e;
+            radii.push(body.radius);
+        }
+        let mean_a = sum_a / asteroids.len() as f64;
+        assert!(
+            (mean_a - BELT_A_PEAK).abs() / BELT_A_PEAK <= 0.05,
+            "mean a {mean_a:.3e} m not within 5% of peak {BELT_A_PEAK:.3e} m"
+        );
+        let mean_e = sum_e / asteroids.len() as f64;
+        let expected_e = BELT_SIGMA_E * (PI / 2.0).sqrt(); // ~0.0138
+        assert!(
+            (mean_e - expected_e).abs() <= 0.003,
+            "mean e {mean_e:.4} vs Rayleigh expectation {expected_e:.4} +- 0.003"
+        );
+        radii.sort_by(f64::total_cmp);
+        let median_r = radii[radii.len() / 2];
+        // q = 3.5 inverse-CDF median is ~1.95e3 m; allow a generous band.
+        assert!(
+            (1.5e3..=3.0e3).contains(&median_r),
+            "median radius {median_r:.1} m outside q=3.5 expectation band"
+        );
+    }
+
+    /// Inclination: recovered from the angular-momentum direction
+    /// (unsigned, so node variation is invisible here but the Rayleigh
+    /// width is not). Mean should track sigma_i * sqrt(pi/2) ~ 2.0 deg.
+    #[test]
+    fn belt_inclinations_are_rayleigh_and_unsigned() {
+        let world = build_pocket_system();
+        let mut sum_deg = 0.0;
+        let mut count = 0;
+        for body in world.bodies.iter().filter(|b| b.kind == Kind::Asteroid) {
+            let h = body.position.cross(body.velocity);
+            let incl = (h.z / h.length()).clamp(-1.0, 1.0).acos();
+            let deg = incl.to_degrees();
+            assert!(
+                deg <= BELT_I_MAX_DEG,
+                "{} inclination {deg:.2} deg above cap",
+                body.name
+            );
+            sum_deg += deg;
+            count += 1;
+        }
+        assert_eq!(count, BELT_COUNT);
+        let mean_deg = sum_deg / count as f64;
+        let expected = BELT_SIGMA_I_DEG * (PI / 2.0).sqrt(); // ~2.01 deg
+        assert!(
+            (mean_deg - expected).abs() <= 0.4,
+            "mean inclination {mean_deg:.3} deg vs Rayleigh expectation {expected:.3} +- 0.4"
+        );
+    }
+
+    #[test]
+    fn keplerian_node_rotates_orbit_about_z() {
+        // Circular orbit at phase 0: position is along +x with node 0,
+        // along +y with node pi/2 (and velocities rotate with it).
+        let mu = G * 1.5e29;
+        let (pos0, vel0) = keplerian_to_state_with_node(mu, 2.0e8, 0.0, 0.1, 0.0, 0.0);
+        let (pos90, vel90) = keplerian_to_state_with_node(mu, 2.0e8, 0.0, 0.1, PI / 2.0, 0.0);
+        assert!(
+            (pos0.x - 2.0e8).abs() < 1.0 && pos0.y.abs() < 1.0 && pos0.z.abs() < 1.0,
+            "{pos0:?}"
+        );
+        assert!(
+            (pos90.y - 2.0e8).abs() < 1.0 && pos90.x.abs() < 1.0 && pos90.z.abs() < 1.0,
+            "{pos90:?}"
+        );
+        assert!(
+            (vel0.x.abs() < 1.0) && (vel90.y.abs() < 1.0),
+            "velocities must rotate with position"
+        );
+        assert!(
+            (pos0.length() - pos90.length()).abs() < 1e-9,
+            "node rotation preserves |r|"
+        );
+        // Wrapper with node 0 agrees with the explicit node-0 call.
+        assert_eq!(keplerian_to_state(mu, 2.0e8, 0.0, 0.1, 0.0), (pos0, vel0));
     }
 
     #[test]

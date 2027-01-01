@@ -65,7 +65,11 @@ fn make_bodies(n: usize) -> Vec<Body> {
             let y = 1.0 - (k as f64 + 0.5) / count as f64 * 2.0;
             let rad = (1.0 - y * y).max(0.0).sqrt();
             let theta = k as f64 * GOLDEN_ANGLE;
-            let position = Vec3d::new(radius * rad * theta.cos(), radius * y, radius * rad * theta.sin());
+            let position = Vec3d::new(
+                radius * rad * theta.cos(),
+                radius * y,
+                radius * rad * theta.sin(),
+            );
             // Tangential direction: position x a fixed non-parallel axis.
             let mut tangent = position.cross(Vec3d::new(0.37, 1.0, 0.21));
             if tangent.length() < 0.1 * radius {
@@ -143,10 +147,18 @@ fn time_step(n: usize) -> f64 {
 fn main() {
     println!("stellar-physics force/integrator benchmark");
     println!("  shells: 4 spherical shells (1e9..8e9 m), deterministic Fibonacci distribution");
-    println!("  softening eps = {EPS:.0} m, dt = {DT:.0} s, integrator = Yoshida4, {STEP_COUNT} timed steps (1 warm-up)");
-    println!("  GPU triggers (docs/research/gpu-forces.md §5): pair-rate > {PAIR_RATE_TRIGGER:.0e}/s, force > {:.0}% of {FRAME_BUDGET_US:.1} us frame (warp 1), N >= {N_TRIGGER}", FORCE_FRAME_FRACTION_TRIGGER * 100.0);
+    println!(
+        "  softening eps = {EPS:.0} m, dt = {DT:.0} s, integrator = Yoshida4, {STEP_COUNT} timed steps (1 warm-up)"
+    );
+    println!(
+        "  GPU triggers (docs/research/gpu-forces.md §5): pair-rate > {PAIR_RATE_TRIGGER:.0e}/s, force > {:.0}% of {FRAME_BUDGET_US:.1} us frame (warp 1), N >= {N_TRIGGER}",
+        FORCE_FRAME_FRACTION_TRIGGER * 100.0
+    );
     println!();
-    println!("{:>6}  {:>10}  {:>16}  {:>12}  {:>18}  {}", "N", "pairs", "us/force-eval", "us/step", "pair-evals/s", "triggers");
+    println!(
+        "{:>6}  {:>10}  {:>16}  {:>12}  {:>18}  {}",
+        "N", "pairs", "us/force-eval", "us/step", "pair-evals/s", "triggers"
+    );
     println!("{}", "-".repeat(92));
 
     struct Row {
@@ -217,6 +229,8 @@ fn main() {
                 );
             }
         }
-        println!("  Note: pair-evals/s is a throughput (pairs / force-eval time), so it is roughly N-independent here; the frame-share and N triggers are the ones that scale with system size.");
+        println!(
+            "  Note: pair-evals/s is a throughput (pairs / force-eval time), so it is roughly N-independent here; the frame-share and N triggers are the ones that scale with system size."
+        );
     }
 }

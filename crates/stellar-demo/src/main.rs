@@ -9,15 +9,27 @@
 //! - W / S: thrust forward / reverse, A / D: strafe, R / F: vertical
 //! - Shift: torch boost (4x thrust). 1-4: time warp 1x / 10x / 100x / 1000x
 //! - P: pause. H: toggle HUD. Esc: release / capture mouse.
+//! - F5: quicksave. F9: quickload (saves/quicksave.json).
 //! - O: toggle predicted orbit lines (on by default): the ship's
 //!   two-body orbit about its nearest massive body, drawn as markers.
 //! - --screenshot PATH: capture one frame after ~3 s and exit.
 
+mod guidance;
+mod intent;
+mod intent_gamepad;
 mod perf_harness;
+mod save;
+mod star_profiles;
 mod station;
+mod station_visual;
 mod system;
 
+use intent::{
+    ShipIntent, apply_intent, apply_thrust, keyboard_intent, mouse_capture, mouse_intent,
+    reset_intent,
+};
 use perf_harness::{BenchConfig, PerfStats};
+use save::handle_quicksave;
 
 #[cfg(test)]
 #[path = "asset_tests.rs"]
@@ -27,28 +39,24 @@ use bevy::asset::LoadState;
 use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::gltf::Gltf;
-use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::render::view::Msaa;
 use bevy::render::view::screenshot::{Capturing, Screenshot, save_to_disk};
-use bevy::window::{CursorGrabMode, CursorOptions, WindowResolution};
-use stellar_engine::physics::collision::earliest_impact;
-use stellar_engine::physics::{BodyId, G, Kind, StepConfig, Vec3d};
+use bevy::window::WindowResolution;
+use stellar_engine::physics::{
+    BodyId, CollisionFilter, ContactConfig, G, Kind, StepConfig, Vec3d, advance_with_contacts,
+};
 use stellar_engine::render::{
     BodyRenderPlugin, BodyVisual, FrameOrigin, LightingPlugin, PhysicsState, StarfieldPlugin,
     body_render::sync_body_transforms,
     lighting::{StarLightProfile, StarLightProfiles},
 };
+use stellar_scripting::{CompiledScripts, ScriptEngine, ScriptState, ScriptingPlugin};
 use system::{MIN_GRAVITATING_MASS, build_pocket_system, recommended_softening};
 
 /// Number of marker points sampled along the predicted orbit.
 const ORBIT_POINT_COUNT: usize = 64;
 
-/// Torch-drive acceleration, m/s^2. Chosen so a ~5e8 m crossing takes
-/// ~10 minutes at full thrust (see docs/demo-system.md). This is a demo
-/// drive, not a realistic chemical engine; Newtonian kinematics only.
-const THRUST: f64 = 3_000.0;
-const BOOST: f64 = 4.0;
 /// Fixed physics substep, seconds of sim time.
 const SUBSTEP: f64 = 1.0;
 /// Maximum substeps per rendered frame (guards against spiral of death).
@@ -135,6 +143,55 @@ struct ScreenshotRequest {
     delay_s: f32,
 }
 
+/// Temperature-driven preset for one star body: the module's
+/// `StarProfile::astraea` (8500 K, 6.0e6 m) / `StarProfile::vesper`
+/// (4200 K, 3.2e6 m) presets by name, or the 5800 K
+/// `StarProfile::fallback` at the body's own radius for unprofiled
+/// stars. The module exposes no `default_profiles()` collection, so
+/// this name match is the equivalent construction.
+fn temperature_profile_for(star: &stellar_engine::physics::Body) -> star_profiles::StarProfile {
+    match star.name.as_str() {
+        "Astraea" => star_profiles::StarProfile::astraea(),
+        "Vesper" => star_profiles::StarProfile::vesper(),
+        _ => star_profiles::StarProfile::fallback(star.radius),
+    }
+}
+
+/// Convert a temperature-derived [`star_profiles::StarProfile`] into
+/// the engine `StarLightProfile` consumed by the lighting rig
+/// (`sync_star_lights` / `reconcile_body_visuals`).
+///
+/// Colour and disc emissive are derived from the profile's
+/// temperature via Helland: `color_linear_normalized` (max channel
+/// pinned to 1.0, as required for a `DirectionalLight` multiplier)
+/// and `disc_emissive_linear` (same chromaticity at the compressed
+/// `P(T)` disc peak, research §4.3) — no hard-coded tints.
+///
+/// Luminosity uses the research §4.2 presentation-compressed
+/// Stefan–Boltzmann scaling (`from_temperature_compressed`,
+/// `p = 0.35` with the `K(T)` efficacy table) rather than the
+/// preset's uncompressed `luminosity_cd`: the raw `R²T⁴` ratio is
+/// 59:1, which would make Vesper ~12x dimmer than authored
+/// (1.27e20 cd vs 1.5e21 cd) and break the EV15 lux calibration.
+/// The compressed form is still a function of `(T, R)` only —
+/// Astraea reproduces its 7.5e21 cd anchor exactly and Vesper lands
+/// at ~1.4e21 cd, within 10% of the authored value — so intensity
+/// is temperature-driven without hand-authored numbers.
+fn light_profile_from_temperature(profile: &star_profiles::StarProfile) -> StarLightProfile {
+    let (r, g, b) = profile.color_linear_normalized();
+    let (emissive_r, emissive_g, emissive_b) = profile.disc_emissive_linear();
+    let compressed = star_profiles::StarProfile::from_temperature_compressed(
+        profile.name.clone(),
+        profile.temperature_k,
+        profile.radius_m,
+    );
+    StarLightProfile {
+        luminous_intensity_cd: compressed.luminosity_cd,
+        color: Color::linear_rgba(r, g, b, 1.0),
+        emissive: LinearRgba::rgb(emissive_r, emissive_g, emissive_b),
+    }
+}
+
 fn main() {
     let mut screenshot_path = None;
     let args: Vec<String> = std::env::args().collect();
@@ -193,16 +250,19 @@ fn main() {
             }
         })
         .unwrap_or(Quat::IDENTITY);
-    // Per-star light profiles (docs/lighting-spec.md §2.2), keyed by
-    // BodyId and matched by name so insertion order cannot matter.
+    // Per-star light profiles, keyed by BodyId and matched by name so
+    // insertion order cannot matter. Temperatures/luminosities come
+    // from the demo `star_profiles` presets (Astraea 8500 K, Vesper
+    // 4200 K, 5800 K fallback); the engine `StarLightProfile`s are
+    // derived from them in `light_profile_from_temperature`, so no
+    // colour or intensity is hard-coded here.
     let mut star_profiles = StarLightProfiles::default();
     for star in world.bodies.iter().filter(|b| b.kind == Kind::Star) {
-        let profile = match star.name.as_str() {
-            "Astraea" => StarLightProfile::astraea(),
-            "Vesper" => StarLightProfile::vesper(),
-            _ => StarLightProfile::fallback(star.radius),
-        };
-        star_profiles.insert(star.id, profile);
+        let temperature_profile = temperature_profile_for(star);
+        star_profiles.insert(
+            star.id,
+            light_profile_from_temperature(&temperature_profile),
+        );
     }
 
     App::new()
@@ -258,20 +318,45 @@ fn main() {
             taken: false,
             delay_s: 3.0,
         })
+        .insert_resource(ShipIntent::default())
         .insert_resource(PerfStats::default())
         .insert_resource(BenchConfig::new(bench_active, bench_duration_secs))
         // No explicit glTF plugin: `DefaultPlugins` already adds
         // `bevy_gltf::GltfPlugin` under the `3d` feature (verified in
         // bevy_internal 0.20.1 `default_plugins.rs`; the workspace
         // enables `3d` for `bevy`). Adding it again would be a duplicate.
-        .add_plugins((BodyRenderPlugin, StarfieldPlugin, LightingPlugin))
+        // ScriptingPlugin has no script-directory config: it loads the
+        // `scripts/` folder relative to the AssetPlugin root. The
+        // AssetPlugin above (CARGO_MANIFEST_DIR/assets) is added first
+        // via DefaultPlugins, so the plugin keeps it and scripts live
+        // in `crates/stellar-demo/assets/scripts/`.
+        .add_plugins((
+            BodyRenderPlugin,
+            StarfieldPlugin,
+            LightingPlugin,
+            ScriptingPlugin,
+        ))
         .add_systems(Startup, (setup, load_ship_model))
         .add_systems(
             Update,
             (
-                record_frame_start.before(handle_input),
-                handle_input,
-                step_physics,
+                record_frame_start,
+                // Run newly compiled / reloaded scripts before the
+                // input chain so staged ScriptState effects (thrust
+                // scale) are visible to step_physics this frame.
+                run_scripts,
+                // Input chain (intent.rs): reset frame-scoped intent,
+                // producers write it, apply_intent consumes attitude +
+                // edges once, quicksave sees the pre-step boundary
+                // state, then step_physics steps with the frozen intent.
+                (
+                    reset_intent,
+                    (mouse_capture, keyboard_intent, mouse_intent),
+                    apply_intent,
+                    handle_quicksave,
+                    step_physics,
+                )
+                    .chain(),
                 recenter_on_ship,
                 attach_ship_model,
                 hide_ship_helper_nodes,
@@ -493,77 +578,77 @@ fn hide_ship_helper_nodes(
     }
 }
 
-/// Mouse look + warp/pause keys. Ship attitude is kinematic; thrust is
-/// applied as `external_accel` in `step_physics`.
-fn handle_input(
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    motion: Res<AccumulatedMouseMotion>,
-    mut cursor: Single<&mut CursorOptions>,
-    mut control: ResMut<ShipControl>,
-    mut config: ResMut<SimConfig>,
-    bench: Res<BenchConfig>,
-) {
-    if keys.just_pressed(KeyCode::Escape) {
-        control.mouse_captured = !control.mouse_captured;
-        cursor.visible = !control.mouse_captured;
-        cursor.grab_mode = if control.mouse_captured {
-            CursorGrabMode::Locked
-        } else {
-            CursorGrabMode::None
-        };
-    }
-    if mouse.just_pressed(MouseButton::Left) && !control.mouse_captured {
-        control.mouse_captured = true;
-        cursor.visible = false;
-        cursor.grab_mode = CursorGrabMode::Locked;
-    }
-    if control.mouse_captured {
-        let (dx, dy) = (motion.delta.x, motion.delta.y);
-        let sensitivity = 0.003;
-        let yaw = Quat::from_rotation_y(-dx * sensitivity);
-        let pitch = Quat::from_rotation_x(-dy * sensitivity);
-        control.orientation = (yaw * control.orientation * pitch).normalize();
-    }
-    // --bench owns the warp (and pause state) so a stray keypress
-    // cannot invalidate a measured phase.
-    if !bench.active {
-        if keys.just_pressed(KeyCode::Digit1) {
-            config.warp = 1.0;
-        }
-        if keys.just_pressed(KeyCode::Digit2) {
-            config.warp = 10.0;
-        }
-        if keys.just_pressed(KeyCode::Digit3) {
-            config.warp = 100.0;
-        }
-        if keys.just_pressed(KeyCode::Digit4) {
-            config.warp = 1000.0;
-        }
-        if keys.just_pressed(KeyCode::KeyP) {
-            config.paused = !config.paused;
-        }
-    }
-    if keys.just_pressed(KeyCode::KeyH) {
-        control.show_hud = !control.show_hud;
-    }
-    if keys.just_pressed(KeyCode::KeyO) {
-        control.show_orbit = !control.show_orbit;
-    }
+/// Shared contact configuration for the demo: fully inelastic
+/// (stop/slide), body-body merge on, default hysteresis. Built once;
+/// `advance_with_contacts` borrows it per substep.
+fn contact_config() -> &'static ContactConfig {
+    static CONFIG: std::sync::OnceLock<ContactConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(ContactConfig::default)
+}
+
+/// Shared collision filter for the demo: ships collide with bodies,
+/// bodies merge/collide with each other, ships do not collide with
+/// each other (single ship). Built once; borrowed per substep.
+fn contact_filter() -> &'static CollisionFilter {
+    static FILTER: std::sync::OnceLock<CollisionFilter> = std::sync::OnceLock::new();
+    FILTER.get_or_init(CollisionFilter::default)
 }
 
 /// Fixed-step physics with time warp. Ship thrust is set as
-/// `external_accel` for each substep (the integrator consumes it).
-/// After each substep, the (now current) state is used as the start of
-/// the next substep for a swept ship-impact check; see
-/// [`respawn_on_impact`] for the response policy.
+/// `external_accel` for each substep from the frame-frozen
+/// [`ShipIntent`] (see `intent.rs`; the integrator consumes it), and
+/// each substep advances through the physics-owned contact solver
+/// ([`advance_with_contacts`], ADR-0006 §1) instead of `world.step`
+/// plus a predictive respawn. A ship contact therefore stops/slides
+/// in place and reports a HUD message; respawn survives only as the
+/// inside-a-body fallback in [`respawn_if_inside`].
+/// Runs every compiled script whenever `ScriptingPlugin` swaps in a
+/// new registry (initial load or a validate-then-swap reload), so
+/// script bindings stage their effects in `ScriptState` instead of
+/// running only at compile time. Runtime errors are logged and never
+/// panic. `CompiledScripts` is replaced via commands, so a reload
+/// may take effect one frame after `poll_script_events`.
+fn run_scripts(
+    state: Res<PhysicsState>,
+    mut script_state: ResMut<ScriptState>,
+    engine: Res<ScriptEngine>,
+    compiled: Res<CompiledScripts>,
+) {
+    if compiled.0.is_empty() || !compiled.is_changed() {
+        return;
+    }
+    // Scripts read simulation time only (ADR-0013 D4/D5), never wall
+    // clock: sync the clock from the physics state before running.
+    script_state.set_time(state.world.sim_time_s);
+    for name in compiled.0.names().collect::<Vec<_>>() {
+        match compiled.0.run(&engine.engine, name) {
+            Ok(()) => info!("script reloaded: {name}"),
+            Err(err) => warn!("stellar-scripting: failed to run script {name}: {err}"),
+        }
+    }
+    for msg in script_state.drain_logs() {
+        info!("script: {msg}");
+    }
+    // Markers are drained so they cannot accumulate unboundedly; the
+    // demo does not render staged markers yet (one staged effect —
+    // thrust scale — proves the pipeline).
+    let markers = script_state.drain_markers();
+    if !markers.is_empty() {
+        info!(
+            "script: {} marker spawn(s) staged (not yet rendered)",
+            markers.len()
+        );
+    }
+}
+
 fn step_physics(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    intent: Res<ShipIntent>,
     mut state: ResMut<PhysicsState>,
     mut config: ResMut<SimConfig>,
     mut control: ResMut<ShipControl>,
     mut perf: ResMut<PerfStats>,
+    script_state: Option<Res<ScriptState>>,
 ) {
     if config.paused {
         return;
@@ -578,16 +663,59 @@ fn step_physics(
         .map(|b| b.id);
     let body_count = state.world.bodies.len();
     config.accumulator += time.delta_secs() as f64 * config.warp;
-    // Time only the substep loop (thrust + Yoshida-4 step + swept
-    // impact check); the accumulator update and backlog drop are
-    // bookkeeping, not physics.
+    // Time only the substep loop (thrust + contact advance);
+    // the accumulator update and backlog drop are bookkeeping,
+    // not physics.
+    // Staged script effect (DEFER): scripts only record into
+    // ScriptState; the staged thrust scale is applied here, at the
+    // substep boundary, by scaling the `external_accel` that
+    // `apply_thrust` sets (apply_thrust itself lives in intent.rs and
+    // stays script-agnostic). Read once per frame, not per substep.
+    // `ScriptStateInner::default()` yields 0.0 despite the crate docs
+    // saying 1.0, so a non-positive / non-finite value means "no
+    // script has staged a scale yet" and falls back to the 1.0 default.
+    let script_thrust_scale = script_state
+        .as_ref()
+        .and_then(|s| s.snapshot())
+        .map(|inner| inner.thrust_scale)
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(1.0);
     let physics_start = std::time::Instant::now();
     let mut steps = 0;
     while config.accumulator >= SUBSTEP && steps < MAX_SUBSTEPS_PER_FRAME {
-        apply_thrust(&mut state, &keys, &control);
-        state.world.step(SUBSTEP, &config.step);
+        apply_thrust(&mut state, &intent, &control);
+        if script_thrust_scale != 1.0 {
+            if let Some(ship_id) = ship_id {
+                if let Some(ship) = state.world.get_mut(ship_id) {
+                    ship.external_accel *= script_thrust_scale;
+                }
+            }
+        }
+        let result = advance_with_contacts(
+            &mut state.world,
+            SUBSTEP,
+            &config.step,
+            contact_config(),
+            contact_filter(),
+        );
         if let Some(ship_id) = ship_id {
-            respawn_on_impact(&mut state, ship_id, &mut control);
+            for event in &result.events {
+                if event.a == ship_id || event.b == ship_id {
+                    let other_id = if event.a == ship_id { event.b } else { event.a };
+                    let target_name = state
+                        .world
+                        .get(other_id)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_else(|| format!("BodyId({})", other_id.0));
+                    info!(
+                        "ship contact with {target_name} (BodyId({})) at TOI {:.3} s, relative speed {:.0} m/s — velocity damped",
+                        other_id.0, event.toi_s, event.relative_speed
+                    );
+                    control.message = "Contact! Velocity damped".to_string();
+                    control.message_time = 5.0;
+                }
+            }
+            respawn_if_inside(&mut state, ship_id, &mut control);
         }
         config.accumulator -= SUBSTEP;
         steps += 1;
@@ -600,91 +728,45 @@ fn step_physics(
     }
 }
 
-/// Swept ship-impact check and response, called after each substep.
+/// Fallback respawn, called after each contact substep: if the ship
+/// ends the substep *inside* another body (centre separation smaller
+/// than the sum of radii), restore the spawn checkpoint and report it.
 ///
-/// The post-step state is treated as the substep-start state for the
-/// *next* substep, so `earliest_impact` predicts the constant-velocity
-/// chord over `[now, now + SUBSTEP]` and the ship respawns before it can
-/// actually reach the body. This is deliberately conservative: it may
-/// fire up to one substep early (and `earliest_impact` ignores gravity
-/// during the predicted chord), but it cannot tunnel at any speed — the
-/// speed-invariance comes from the swept quadratic, not from `SUBSTEP`.
-///
-/// Limitation (v0.1): the integrator is *not* re-simulated to the time
-/// of impact. The full advance-to-TOI loop from `docs/research/collision.md`
-/// §4.2 (chord-interpolate all bodies to `t*`, fire the event, re-query
-/// the remainder of the substep) is future work; at pocket speeds a
-/// one-substep-early respawn is good enough.
-///
-/// Response policy (v0.1): respawn, not destroy. The ship is restored
-/// to `ShipControl::spawn_position` / `spawn_velocity`, a HUD message is
-/// shown, and the impact is logged. No score/lives state exists yet.
-fn respawn_on_impact(state: &mut PhysicsState, ship_id: BodyId, control: &mut ShipControl) {
-    let Some(event) = earliest_impact(&state.world, ship_id, SUBSTEP) else {
+/// This is intentionally a last resort, not the normal response. The
+/// contact solver (`advance_with_contacts`) resolves impacts at the
+/// time of impact and separates the pair to exactly the sum of radii,
+/// so a normal contact never reaches this check — the ship stops and
+/// slides instead of teleporting. The fallback exists only for states
+/// the solver cannot separate: a saturated substep (resolution cap
+/// hit, remainder discarded), a body merged onto the ship, or any
+/// future solver path that leaves a penetration. Spawning is the only
+/// deterministic recovery that cannot leave the ship stuck inside a
+/// collider.
+fn respawn_if_inside(state: &mut PhysicsState, ship_id: BodyId, control: &mut ShipControl) {
+    let Some(ship) = state.world.get(ship_id) else {
         return;
     };
-    let target_name = state
-        .world
-        .get(event.body)
-        .map(|b| b.name.clone())
-        .unwrap_or_else(|| format!("BodyId({})", event.body.0));
-    info!(
-        "ship impact with {target_name} (BodyId({})) at TOI {:.3} s, relative speed {:.0} m/s — respawning ship",
-        event.body.0, event.toi_s, event.relative_speed
+    let (ship_position, ship_radius) = (ship.position, ship.radius);
+    let Some(other) = state.world.bodies.iter().find(|b| {
+        b.id != ship_id
+            && b.radius.is_finite()
+            && b.radius > 0.0
+            && (b.position - ship_position).length() < ship_radius + b.radius
+    }) else {
+        return;
+    };
+    let target_name = other.name.clone();
+    warn!(
+        "ship ended a substep inside {target_name} (BodyId({})) — respawning to spawn checkpoint",
+        other.id.0
     );
     if let Some(ship) = state.world.get_mut(ship_id) {
         ship.position = control.spawn_position;
         ship.velocity = control.spawn_velocity;
         ship.external_accel = Vec3d::ZERO;
     }
-    control.message = format!(
-        "Impact with {target_name} at {:.0} m/s - respawned",
-        event.relative_speed
-    );
+    control.message = format!("Inside {target_name} — respawned to spawn");
     control.message_time = 5.0;
-}
-
-/// Thrust along the ship's attitude axes: W/S forward, A/D strafe, R/F up.
-/// No drag, no terminal velocity, no speed cap — pure Newtonian acceleration.
-fn apply_thrust(
-    state: &mut ResMut<PhysicsState>,
-    keys: &ButtonInput<KeyCode>,
-    control: &ShipControl,
-) {
-    let Some(ship_index) = state.world.bodies.iter().position(|b| b.kind == Kind::Ship) else {
-        return;
-    };
-    let boost = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-        BOOST
-    } else {
-        1.0
-    };
-    let mut dir = Vec3::ZERO;
-    if keys.pressed(KeyCode::KeyW) {
-        dir += Vec3::Z;
-    }
-    if keys.pressed(KeyCode::KeyS) {
-        dir -= Vec3::Z;
-    }
-    if keys.pressed(KeyCode::KeyD) {
-        dir += Vec3::X;
-    }
-    if keys.pressed(KeyCode::KeyA) {
-        dir -= Vec3::X;
-    }
-    if keys.pressed(KeyCode::KeyR) {
-        dir += Vec3::Y;
-    }
-    if keys.pressed(KeyCode::KeyF) {
-        dir -= Vec3::Y;
-    }
-    if dir.length_squared() == 0.0 {
-        return;
-    }
-    // Ship forward is +Z in the attitude frame; thrust follows the ship.
-    let rotated = control.orientation * dir.normalize();
-    state.world.bodies[ship_index].external_accel =
-        Vec3d::new(rotated.x as f64, rotated.y as f64, rotated.z as f64) * THRUST * boost;
 }
 
 fn recenter_on_ship(state: Res<PhysicsState>, mut origin: ResMut<FrameOrigin>) {
@@ -987,6 +1069,99 @@ mod tests {
         );
     }
 
+    fn test_ship_control() -> ShipControl {
+        ShipControl {
+            orientation: Quat::IDENTITY,
+            spawn_position: Vec3d::new(1.0e8, 0.0, 0.0),
+            spawn_velocity: Vec3d::new(0.0, 1000.0, 0.0),
+            mouse_captured: false,
+            show_hud: true,
+            message: String::new(),
+            message_time: 0.0,
+            show_orbit: true,
+        }
+    }
+
+    #[test]
+    fn respawn_if_inside_only_fires_when_inside_a_body() {
+        use stellar_engine::physics::{Body, PhysicsWorld};
+        let mut world = PhysicsWorld::new();
+        let mut ship = Body::new(BodyId(0), "Ship", Kind::Ship, 1.0, 20.0);
+        ship.position = Vec3d::ZERO;
+        ship.velocity = Vec3d::new(5.0, 0.0, 0.0);
+        let ship_id = world.add(ship);
+        let mut planet = Body::new(BodyId(0), "Veyra", Kind::Planet, 1.0e24, 100.0);
+        planet.position = Vec3d::new(1000.0, 0.0, 0.0);
+        world.add(planet);
+        let mut state = PhysicsState::new(world);
+        let mut control = test_ship_control();
+        // 1000 m apart: not inside, untouched.
+        respawn_if_inside(&mut state, ship_id, &mut control);
+        assert_eq!(state.world.get(ship_id).unwrap().position, Vec3d::ZERO);
+        assert!(control.message.is_empty());
+        // Move the ship inside the planet: respawn to the checkpoint.
+        state.world.get_mut(ship_id).unwrap().position = Vec3d::new(1005.0, 0.0, 0.0);
+        respawn_if_inside(&mut state, ship_id, &mut control);
+        let ship = state.world.get(ship_id).unwrap();
+        assert_eq!(ship.position, control.spawn_position);
+        assert_eq!(ship.velocity, control.spawn_velocity);
+        assert!(control.message.contains("respawned"), "{}", control.message);
+    }
+
+    #[test]
+    fn wired_profiles_are_temperature_driven() {
+        // Astraea: 8500 K preset, blue-white (blue-led), anchor intensity.
+        let astraea = crate::star_profiles::StarProfile::astraea();
+        assert_eq!(astraea.temperature_k, 8500.0);
+        let light = light_profile_from_temperature(&astraea);
+        assert_eq!(light.luminous_intensity_cd, 7.5e21);
+        let (r, g, b) = astraea.color_linear_normalized();
+        assert!(b > g && g > r, "8500 K must be blue-led: ({r}, {g}, {b})");
+        assert_eq!(light.color.to_linear().red, r);
+        assert_eq!(light.color.to_linear().blue, b);
+        // Disc emissive shares the chromaticity at the P(T) peak.
+        assert!((light.emissive.red - astraea.disc_emissive_linear().0).abs() < f32::EPSILON);
+
+        // Vesper: cool 4200 K companion, red-led, ~5:1 compressed ratio
+        // (not the raw 59:1, which would be ~12x dimmer than authored).
+        let vesper = crate::star_profiles::StarProfile::vesper();
+        assert_eq!(vesper.temperature_k, 4200.0);
+        let light = light_profile_from_temperature(&vesper);
+        assert!(
+            (light.luminous_intensity_cd - 1.5e21).abs() / 1.5e21 < 0.10,
+            "vesper intensity {} not within 10% of authored 1.5e21",
+            light.luminous_intensity_cd
+        );
+        let (r, g, b) = vesper.color_linear_normalized();
+        assert!(r > g && g > b, "4200 K must be red-led: ({r}, {g}, {b})");
+
+        // Fallback: derived at 5800 K from the given radius.
+        let fallback = crate::star_profiles::StarProfile::fallback(3.0e6);
+        assert_eq!(fallback.temperature_k, 5800.0);
+        let light = light_profile_from_temperature(&fallback);
+        assert!(light.luminous_intensity_cd.is_finite() && light.luminous_intensity_cd > 0.0);
+    }
+
+    #[test]
+    fn temperature_profile_for_matches_presets_by_name() {
+        use stellar_engine::physics::{Body, BodyId, Kind};
+        let astraea = Body::new(BodyId(0), "Astraea", Kind::Star, 1.0, 6.0e6);
+        let vesper = Body::new(BodyId(0), "Vesper", Kind::Star, 1.0, 3.2e6);
+        let other = Body::new(BodyId(0), "Unprofiled", Kind::Star, 1.0, 1.0e6);
+        assert_eq!(
+            temperature_profile_for(&astraea),
+            crate::star_profiles::StarProfile::astraea()
+        );
+        assert_eq!(
+            temperature_profile_for(&vesper),
+            crate::star_profiles::StarProfile::vesper()
+        );
+        assert_eq!(
+            temperature_profile_for(&other),
+            crate::star_profiles::StarProfile::fallback(1.0e6)
+        );
+    }
+
     #[test]
     fn hyperbolic_state_has_no_predicted_orbit() {
         let origin = FrameOrigin::default();
@@ -1110,7 +1285,7 @@ fn update_hud(
         "Stellar pocket system - bodies: {}  warp: {}x  {}\n\
          speed rel. to {}: {:.0} m/s (barycentric {:.0} m/s, {:.4} c)  sim t: {:.0} s\n\
          FPS: {:.1} (rolling 60)  frame: {:.2} ms (p95 {:.2})  physics: {:.2} ms (p95 {:.2})\n\
-         Click: capture mouse   W/S/A/D/R/F: thrust   Shift: boost   1-4: warp   P: pause   O: orbit lines on/off",
+         Click: capture mouse   W/S/A/D/R/F: thrust   Shift: boost   1-4: warp   P: pause   O: orbit lines on/off   F5: quicksave   F9: quickload",
         state.world.bodies.len(),
         config.warp,
         if config.paused { "PAUSED" } else { "" },

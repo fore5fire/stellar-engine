@@ -37,12 +37,18 @@
 //! # Camera post settings
 //!
 //! [`ensure_camera_post_settings`] applies the spec §2.3/§2.6 look to
-//! every `Camera3d` that lacks the components: explicit [`Hdr`],
-//! `Tonemapping::AcesFitted`, fixed `Exposure { ev100: 15.0 }`
-//! (`Exposure::SUNLIGHT` — *never* `from_physical_camera` with the
-//! f/1 default, which is EV100 ≈ 6.97 and ~256x too bright for 100k
-//! lux), and a thresholded additive [`Bloom`] (threshold 1.5, so only
-//! HDR star discs bloom). Existing components are never overwritten.
+//! every `Camera3d`: explicit [`Hdr`], `Tonemapping::AcesFitted`,
+//! fixed `Exposure { ev100: 15.0 }` (`Exposure::SUNLIGHT` — *never*
+//! `from_physical_camera` with the f/1 default, which is EV100 ≈ 6.97
+//! and ~256x too bright for 100k lux), a thresholded additive [`Bloom`]
+//! (threshold 1.5, so only HDR star discs bloom), and preset `Msaa`.
+//! Under `DefaultPlugins` Bevy auto-inserts its own defaults on
+//! `Camera3d` via `#[require]` / `register_required_components`
+//! (`Exposure::BLENDER` EV100 9.7, `Tonemapping::TonyMcMapface`,
+//! `Msaa::Sample4`), so values equal to those Bevy defaults are
+//! corrected to the spec values; genuinely customised values
+//! (ev100 outside 9.0..=10.5, non-`TonyMcMapface` tonemapping,
+//! non-`Sample4` MSAA) are left alone.
 //!
 //! Ambient is a cool-blue [`GlobalAmbientLight`] at 250 cd/m²
 //! (spec §2.5), visible as a night-side fill at EV15.
@@ -322,6 +328,29 @@ pub fn default_exposure() -> Exposure {
     Exposure::SUNLIGHT
 }
 
+/// Inclusive EV100 window recognised as Bevy's auto-inserted default
+/// exposure (`Exposure::BLENDER`, ev100 9.7, via
+/// `register_required_components::<Camera3d, Exposure>()` in
+/// `bevy_render::camera::CameraPlugin`). Values inside the window are
+/// treated as "never customised" and corrected to the spec exposure;
+/// values outside it are treated as a deliberate user choice.
+/// The window is deliberately wider than the single default value so
+/// near-default tweaks that are still clearly Bevy-default-derived
+/// are also corrected, per the fix for verification #3.
+pub const BEVY_DEFAULT_EXPOSURE_EV100_RANGE: std::ops::RangeInclusive<f32> = 9.0..=10.5;
+
+pub fn is_bevy_default_exposure(ev100: f32) -> bool {
+    BEVY_DEFAULT_EXPOSURE_EV100_RANGE.contains(&ev100)
+}
+
+/// Bevy's auto-inserted default tonemapping for `Camera3d`
+/// (`register_required_components::<Camera3d, Tonemapping>()` in
+/// `bevy_core_pipeline::core_3d`, whose `Default` is
+/// `Tonemapping::TonyMcMapface`).
+pub fn is_bevy_default_tonemapping(tonemapping: &Tonemapping) -> bool {
+    matches!(tonemapping, Tonemapping::TonyMcMapface)
+}
+
 /// Tunables kept for game-level ambient override. Defaults are the
 /// spec §2.5 values; lighting itself is profile-driven (see above).
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
@@ -494,10 +523,16 @@ pub fn sync_star_lights(
     }
 }
 
-/// Applies the engine default post look to cameras that lack it:
-/// explicit `Hdr`, thresholded additive `Bloom`, ACES tonemapping,
-/// fixed EV100 15 `Exposure`, and preset `Msaa`. Existing components
-/// are never overwritten.
+/// Applies the engine default post look to cameras: explicit `Hdr`,
+/// thresholded additive `Bloom`, ACES tonemapping, fixed EV100 15
+/// `Exposure`, and preset `Msaa`. Missing components are inserted.
+/// Components present with Bevy's auto-inserted defaults (EV100 in
+/// 9.0..=10.5, `Tonemapping::TonyMcMapface`, `Msaa::Sample4`) are
+/// replaced with the spec/preset values — under `DefaultPlugins` those
+/// defaults arrive via `#[require]`/`register_required_components`
+/// before this system ever runs, so a fill-only-if-missing check would
+/// never take effect. Customised values outside those defaults are
+/// left alone.
 pub fn ensure_camera_post_settings(
     mut commands: Commands,
     settings: Res<StarLightSettings>,
@@ -523,19 +558,41 @@ pub fn ensure_camera_post_settings(
         if bloom.is_none() {
             commands.entity(entity).insert(bloom_for(resolved));
         }
-        if tonemapping.is_none() {
-            commands.entity(entity).insert(Tonemapping::AcesFitted);
+        match tonemapping {
+            None => {
+                commands.entity(entity).insert(Tonemapping::AcesFitted);
+            }
+            Some(t) if is_bevy_default_tonemapping(t) => {
+                commands.entity(entity).insert(Tonemapping::AcesFitted);
+            }
+            Some(_) => {} // custom tonemapping: leave alone
         }
-        if exposure.is_none() {
-            commands
-                .entity(entity)
-                .insert(Exposure { ev100: settings.exposure_ev100 });
+        match exposure {
+            None => {
+                commands.entity(entity).insert(Exposure {
+                    ev100: settings.exposure_ev100,
+                });
+            }
+            Some(e) if is_bevy_default_exposure(e.ev100) && e.ev100 != settings.exposure_ev100 => {
+                commands.entity(entity).insert(Exposure {
+                    ev100: settings.exposure_ev100,
+                });
+            }
+            Some(_) => {} // custom exposure: leave alone
         }
         if hdr.is_none() {
             commands.entity(entity).insert(Hdr);
         }
-        if msaa.is_none() {
-            commands.entity(entity).insert(resolved.msaa);
+        match msaa {
+            None => {
+                commands.entity(entity).insert(resolved.msaa);
+            }
+            // Bevy's auto-inserted default; correct it to the preset
+            // (Off on Low/Medium). No-op on High, where resolved == Sample4.
+            Some(Msaa::Sample4) if resolved.msaa != Msaa::Sample4 => {
+                commands.entity(entity).insert(resolved.msaa);
+            }
+            Some(_) => {} // custom MSAA: leave alone
         }
     }
 }
@@ -844,5 +901,101 @@ mod tests {
         let ambient = world.resource::<GlobalAmbientLight>();
         assert_eq!(ambient.brightness, 250.0);
         assert_eq!(ambient.brightness, StarLightSettings::default().ambient_brightness);
+    }
+
+    #[test]
+    fn bevy_default_detection_boundaries() {
+        // Bevy default Exposure::BLENDER is ev100 9.7; the correction
+        // window is inclusive 9.0..=10.5.
+        assert!(is_bevy_default_exposure(9.0));
+        assert!(is_bevy_default_exposure(9.7));
+        assert!(is_bevy_default_exposure(10.5));
+        assert!(!is_bevy_default_exposure(8.999));
+        assert!(!is_bevy_default_exposure(10.501));
+        assert!(!is_bevy_default_exposure(15.0));
+        assert!(!is_bevy_default_exposure(f32::NAN));
+        assert!(is_bevy_default_tonemapping(&Tonemapping::TonyMcMapface));
+        assert!(!is_bevy_default_tonemapping(&Tonemapping::AcesFitted));
+        assert!(!is_bevy_default_tonemapping(&Tonemapping::Reinhard));
+    }
+
+    #[test]
+    fn headless_camera_post_settings_corrects_bevy_defaults() {
+        // Reproduces DefaultPlugins: Camera3d already carries Bevy's
+        // #[require]/register_required_components defaults
+        // (Exposure::BLENDER 9.7, TonyMcMapface, Msaa::Sample4) before
+        // ensure_camera_post_settings runs. MinimalPlugins does not
+        // register those, so the defaults are pre-inserted explicitly
+        // here — the previous fill-if-missing test passed falsely
+        // because the components were absent, not because they were
+        // corrected (verification #3, §6).
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(LightingPlugin);
+        let default_camera = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Transform::default(),
+                Exposure::BLENDER, // ev100 9.7
+                Tonemapping::TonyMcMapface,
+                Msaa::Sample4,
+            ))
+            .id();
+        // Customised camera: must be left alone.
+        let custom_camera = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Transform::default(),
+                Exposure { ev100: 12.0 },
+                Tonemapping::Reinhard,
+                Msaa::Sample2,
+            ))
+            .id();
+        // Just outside the default window: also custom.
+        let edge_camera = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Transform::default(),
+                Exposure { ev100: 10.6 },
+                Tonemapping::AcesFitted,
+            ))
+            .id();
+        app.update();
+        {
+            let world = app.world();
+            // Bevy defaults corrected to spec (Medium: Msaa::Off).
+            assert_eq!(world.get::<Exposure>(default_camera).unwrap().ev100, 15.0);
+            assert_eq!(
+                world.get::<Tonemapping>(default_camera).unwrap(),
+                &Tonemapping::AcesFitted
+            );
+            assert_eq!(world.get::<Msaa>(default_camera).unwrap(), &Msaa::Off);
+            assert!(world.get::<Hdr>(default_camera).is_some());
+            assert_eq!(
+                world
+                    .get::<Bloom>(default_camera)
+                    .unwrap()
+                    .prefilter
+                    .threshold,
+                1.5
+            );
+            // Custom values untouched.
+            assert_eq!(world.get::<Exposure>(custom_camera).unwrap().ev100, 12.0);
+            assert_eq!(
+                world.get::<Tonemapping>(custom_camera).unwrap(),
+                &Tonemapping::Reinhard
+            );
+            assert_eq!(world.get::<Msaa>(custom_camera).unwrap(), &Msaa::Sample2);
+            assert_eq!(world.get::<Exposure>(edge_camera).unwrap().ev100, 10.6);
+        }
+        // Idempotent: a second update must not drift or panic.
+        app.update();
+        assert_eq!(
+            app.world().get::<Exposure>(default_camera).unwrap().ev100,
+            15.0
+        );
     }
 }

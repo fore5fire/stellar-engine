@@ -15,8 +15,11 @@
 
 mod system;
 
+use bevy::camera::{Exposure, Hdr};
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
+use bevy::render::view::Msaa;
 use bevy::render::view::screenshot::{Capturing, Screenshot, save_to_disk};
 use bevy::window::{CursorGrabMode, CursorOptions, WindowResolution};
 use stellar_engine::physics::collision::earliest_impact;
@@ -198,8 +201,23 @@ fn main() {
 fn setup(mut commands: Commands) {
     // Camera: local-frame, far plane far beyond the whole pocket system so
     // distant bodies are never frustum-culled by the default far=1000.
+    // Exposure/Tonemapping/Msaa are given explicitly in the bundle:
+    // under DefaultPlugins, CameraPlugin/Core3dPlugin register
+    // #[require] defaults (Exposure::BLENDER ev100 9.7,
+    // Tonemapping::TonyMcMapface, Msaa::Sample4) on Camera3d, and
+    // BundleInfo filters required components already present
+    // explicitly (bevy_ecs bundle/info.rs), so explicit bundle values
+    // win over those defaults. Hdr is not a Camera3d requirement
+    // (Camera3d only requires Camera+Projection; Hdr arrives only via
+    // Bloom's #[require(Hdr)] or LightingPlugin), so it is added
+    // explicitly here too. This also keeps the spec look even before
+    // LightingPlugin's ensure_camera_post_settings first runs.
     commands.spawn((
         Camera3d::default(),
+        Exposure { ev100: 15.0 },
+        Tonemapping::AcesFitted,
+        Hdr,
+        Msaa::Off,
         Camera {
             clear_color: ClearColorConfig::Custom(Color::srgb(0.002, 0.004, 0.012)),
             ..default()

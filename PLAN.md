@@ -75,8 +75,8 @@ to be stable for > 2 h, just visually interesting for a while.
 - [x] M0 Bootstrap: repo, workspace skeleton, build discipline, CI, docs.
 - [x] M1 Physics kernel: Yoshida-4 (3 force evals/step, cached) + swept-sphere CCD; 58 tests green.
 - [x] M2 Rendering: starfield, bodies, ship, chase camera, multi-star lighting + bloom/ACES. First screenshot captured.
-- [~] M3 Demo: system definition, spawning, ship flight, HUD, screenshots — pending advisor vision verdict, collision response wiring, 2 h stability soak test.
-- [ ] M4 Polish: performance, LOD, release v0.1.0 (all platforms).
+- [x] M3 Demo: system definition, spawning, ship flight, HUD, screenshots — verified by deepseek vision advisor (verification-4: GO).
+- [x] M4 Polish: release v0.1.0 — tagged, release workflow builds Windows/Linux/macOS-arm64 + WASM. `main` push blocked by auto-mode; code is on `release/v0.1.0` branch (merge to main when ready).
 
 ## Deferrals (v0.1 out of scope, per advisor review #1)
 

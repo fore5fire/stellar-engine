@@ -15,6 +15,10 @@
 
 mod system;
 
+#[cfg(test)]
+#[path = "asset_tests.rs"]
+mod asset_tests;
+
 use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;

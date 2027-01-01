@@ -45,6 +45,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
       - name: Build release
         run: cargo build --release -p stellar-demo --target ${{ matrix.target }}
       - name: Package
@@ -82,7 +87,7 @@ jobs:
           cargo build --release -p stellar-demo --target wasm32-unknown-unknown
           mkdir -p dist/stellar-demo-web
           wasm-bindgen --target web --out-dir dist/stellar-demo-web \
-            target/wasm32-unknown-unknown/release/stellar_demo.wasm
+            target/wasm32-unknown-unknown/release/stellar-demo.wasm
           cp crates/stellar-demo/web/index.html dist/stellar-demo-web/
           (cd dist && tar -czf stellar-demo-web.tar.gz stellar-demo-web)
       - uses: actions/upload-artifact@v4

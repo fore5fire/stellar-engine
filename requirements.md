@@ -42,6 +42,7 @@
 [ ] launcher with auto update
 [x] game agnostic engine supports pluggable, composable, optional systems
 [ ] first game's assets from https://github.com/BachNewton/space-game-assets/releases
+[ ] Networking with a dedicated server (not peer-to-peer host) using ~/src/tanks networking as inspiration for a consistent stack: one transport layer supporting both best-effort (unreliable, low-latency) and guaranteed (reliable, ordered) packets over the same connection, with a deterministic-simulation-friendly lockstep or authoritative-server model decided in an ADR before implementation
 
 
  Use 16 glimmer subagents to build an engine for realistic space sims using bevy. We should use high precision 3rd or 4th order integrated n-body gravity

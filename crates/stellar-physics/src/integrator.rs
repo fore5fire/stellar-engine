@@ -34,7 +34,7 @@ pub enum Integrator {
 }
 
 /// Step configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StepConfig {
     pub integrator: Integrator,
     /// Plummer softening length, m. Should be <= smallest body radius.

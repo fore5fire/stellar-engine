@@ -5052,6 +5052,7 @@ dependencies = [
  "bevy",
  "glam 0.34.4",
  "serde",
+ "serde_json",
  "stellar-physics",
  "thiserror 2.0.30",
 ]

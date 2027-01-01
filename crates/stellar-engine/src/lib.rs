@@ -18,7 +18,9 @@
 // Re-export the whole physics crate as `physics` so existing
 // `stellar_engine::physics::...` paths keep working.
 pub use stellar_physics as physics;
+pub mod perf;
 pub mod render;
+pub mod snapshot;
 
 pub use physics::collision::{CollisionEvent, CollisionGrid, Hit, earliest_impact, time_of_impact};
 pub use physics::{

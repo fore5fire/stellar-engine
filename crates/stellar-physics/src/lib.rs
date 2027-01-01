@@ -5,14 +5,19 @@
 
 mod body;
 pub mod collision;
+pub mod contact;
 mod force;
 mod integrator;
 mod world;
 
 pub use body::{Body, BodyId, Kind};
+pub use contact::{
+    Collider, CollisionFilter, ContactConfig, ContactEvent, ContactOutcome, ContactRecord,
+    ContactState, ContactStepResult, advance_with_contacts, collider_of, toi_colliders,
+};
 pub use force::{compute_accelerations, potential_energy};
 pub use integrator::{AccelCache, Integrator, StepConfig, step_yoshida4, step_yoshida4_cached};
-pub use world::PhysicsWorld;
+pub use world::{AttachmentState, PhysicsWorld};
 
 /// Double-precision 3-vector (SI). A thin alias over glam's `DVec3` so the
 /// kernel's public API does not leak glam types into game code.

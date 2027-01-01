@@ -13,7 +13,11 @@
 //!   two-body orbit about its nearest massive body, drawn as markers.
 //! - --screenshot PATH: capture one frame after ~3 s and exit.
 
+mod perf_harness;
+mod station;
 mod system;
+
+use perf_harness::{BenchConfig, PerfStats};
 
 #[cfg(test)]
 #[path = "asset_tests.rs"]
@@ -137,6 +141,17 @@ fn main() {
     if let Some(pos) = args.iter().position(|a| a == "--screenshot") {
         screenshot_path = args.get(pos + 1).cloned();
     }
+    // --bench: fixed wall-time measurement at warp 1x and 10x after a
+    // warm-up, then print a summary table and exit 0. Normal play is
+    // unchanged when absent. --bench-seconds <n> shortens the measured
+    // phases (default 10 s each; see docs/perf-v0.2.md).
+    let bench_active = args.iter().any(|a| a == "--bench");
+    let bench_duration_secs = args
+        .iter()
+        .position(|a| a == "--bench-seconds")
+        .and_then(|pos| args.get(pos + 1))
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(perf_harness::BENCH_DEFAULT_SECS);
 
     let world = build_pocket_system();
     let softening = recommended_softening(&world);
@@ -203,19 +218,20 @@ fn main() {
                     ..default()
                 })
                 .set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Stellar — Pocket System".into(),
-                resolution: WindowResolution::new(1280, 720),
-                // Explicit: resizable, at the compositor's default
-                // position (no `position` override). The portrait
-                // 1092x1404 capture despite this 1280x720 request is
-                // treated as a compositor artifact; re-verified on
-                // re-shoot.
-                resizable: true,
-                ..default()
-            }),
-            ..default()
-        }))
+                    primary_window: Some(Window {
+                        title: "Stellar — Pocket System".into(),
+                        resolution: WindowResolution::new(1280, 720),
+                        // Explicit: resizable, at the compositor's default
+                        // position (no `position` override). The portrait
+                        // 1092x1404 capture despite this 1280x720 request is
+                        // treated as a compositor artifact; re-verified on
+                        // re-shoot.
+                        resizable: true,
+                        ..default()
+                    }),
+                    ..default()
+                }),
+        )
         .insert_resource(PhysicsState::new(world))
         .insert_resource(star_profiles)
         .insert_resource(SimConfig {
@@ -242,6 +258,8 @@ fn main() {
             taken: false,
             delay_s: 3.0,
         })
+        .insert_resource(PerfStats::default())
+        .insert_resource(BenchConfig::new(bench_active, bench_duration_secs))
         // No explicit glTF plugin: `DefaultPlugins` already adds
         // `bevy_gltf::GltfPlugin` under the `3d` feature (verified in
         // bevy_internal 0.20.1 `default_plugins.rs`; the workspace
@@ -251,6 +269,7 @@ fn main() {
         .add_systems(
             Update,
             (
+                record_frame_start.before(handle_input),
                 handle_input,
                 step_physics,
                 recenter_on_ship,
@@ -263,6 +282,8 @@ fn main() {
                     .after(recenter_on_ship),
                 update_hud,
                 handle_screenshot,
+                record_frame.after(handle_screenshot),
+                bench_tick.after(record_frame),
             ),
         )
         .run();
@@ -481,6 +502,7 @@ fn handle_input(
     mut cursor: Single<&mut CursorOptions>,
     mut control: ResMut<ShipControl>,
     mut config: ResMut<SimConfig>,
+    bench: Res<BenchConfig>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         control.mouse_captured = !control.mouse_captured;
@@ -503,20 +525,24 @@ fn handle_input(
         let pitch = Quat::from_rotation_x(-dy * sensitivity);
         control.orientation = (yaw * control.orientation * pitch).normalize();
     }
-    if keys.just_pressed(KeyCode::Digit1) {
-        config.warp = 1.0;
-    }
-    if keys.just_pressed(KeyCode::Digit2) {
-        config.warp = 10.0;
-    }
-    if keys.just_pressed(KeyCode::Digit3) {
-        config.warp = 100.0;
-    }
-    if keys.just_pressed(KeyCode::Digit4) {
-        config.warp = 1000.0;
-    }
-    if keys.just_pressed(KeyCode::KeyP) {
-        config.paused = !config.paused;
+    // --bench owns the warp (and pause state) so a stray keypress
+    // cannot invalidate a measured phase.
+    if !bench.active {
+        if keys.just_pressed(KeyCode::Digit1) {
+            config.warp = 1.0;
+        }
+        if keys.just_pressed(KeyCode::Digit2) {
+            config.warp = 10.0;
+        }
+        if keys.just_pressed(KeyCode::Digit3) {
+            config.warp = 100.0;
+        }
+        if keys.just_pressed(KeyCode::Digit4) {
+            config.warp = 1000.0;
+        }
+        if keys.just_pressed(KeyCode::KeyP) {
+            config.paused = !config.paused;
+        }
     }
     if keys.just_pressed(KeyCode::KeyH) {
         control.show_hud = !control.show_hud;
@@ -537,6 +563,7 @@ fn step_physics(
     mut state: ResMut<PhysicsState>,
     mut config: ResMut<SimConfig>,
     mut control: ResMut<ShipControl>,
+    mut perf: ResMut<PerfStats>,
 ) {
     if config.paused {
         return;
@@ -549,7 +576,12 @@ fn step_physics(
         .iter()
         .find(|b| b.kind == Kind::Ship)
         .map(|b| b.id);
+    let body_count = state.world.bodies.len();
     config.accumulator += time.delta_secs() as f64 * config.warp;
+    // Time only the substep loop (thrust + Yoshida-4 step + swept
+    // impact check); the accumulator update and backlog drop are
+    // bookkeeping, not physics.
+    let physics_start = std::time::Instant::now();
     let mut steps = 0;
     while config.accumulator >= SUBSTEP && steps < MAX_SUBSTEPS_PER_FRAME {
         apply_thrust(&mut state, &keys, &control);
@@ -560,6 +592,8 @@ fn step_physics(
         config.accumulator -= SUBSTEP;
         steps += 1;
     }
+    let physics_ms = physics_start.elapsed().as_secs_f64() * 1000.0;
+    perf.record_physics(physics_ms, steps as u64, body_count);
     if steps == MAX_SUBSTEPS_PER_FRAME && config.accumulator >= SUBSTEP {
         // Drop the backlog rather than spiral; warp is effectively clamped.
         config.accumulator = 0.0;
@@ -970,12 +1004,72 @@ mod tests {
     }
 }
 
+/// First `Update` system: stamp the frame start for [`PerfStats`].
+fn record_frame_start(mut perf: ResMut<PerfStats>) {
+    perf.begin_frame();
+}
+
+/// Last `Update` system before `bench_tick`: fold the elapsed frame
+/// time into the rolling [`PerfStats`] windows.
+fn record_frame(mut perf: ResMut<PerfStats>) {
+    perf.record_frame();
+}
+
+/// `--bench` driver: when the current phase (warm-up, then warp 1x
+/// and 10x) has run for its wall-time budget, bank a summary of the
+/// rolling [`PerfStats`] window, reset the stats, and move on. After
+/// the last phase, print the table and exit 0. No-op in normal play.
+fn bench_tick(
+    mut bench: ResMut<BenchConfig>,
+    mut perf: ResMut<PerfStats>,
+    mut config: ResMut<SimConfig>,
+) {
+    if !bench.active || !bench.phase_done() {
+        return;
+    }
+    if bench.is_warmup() {
+        info!(
+            "--bench warm-up done ({} s); discarding {} frames",
+            bench.phase_duration_secs(),
+            perf.frames()
+        );
+    } else if let Some(warp) = bench.current_warp() {
+        let duration_secs = bench.phase_duration_secs();
+        let summary = perf.summary();
+        bench.results.push(perf_harness::BenchPhaseResult {
+            warp,
+            duration_secs,
+            summary,
+        });
+    }
+    perf.reset();
+    bench.advance();
+    // After advancing, phase_index > warps.len() means every measured
+    // phase has run (checking is_last_phase() here would exit before
+    // the final phase ever ran).
+    if bench.phase_index > bench.warps.len() {
+        bench.print_table();
+        std::process::exit(0);
+    }
+    if let Some(warp) = bench.current_warp() {
+        config.warp = warp;
+        config.paused = false;
+        config.accumulator = 0.0;
+        info!(
+            "--bench phase: warp {}x for {} s",
+            warp,
+            bench.phase_duration_secs()
+        );
+    }
+}
+
 fn update_hud(
     time: Res<Time>,
     state: Res<PhysicsState>,
     config: Res<SimConfig>,
     mut control: ResMut<ShipControl>,
     mut text: Single<&mut Text>,
+    perf: Res<PerfStats>,
 ) {
     // Transient messages (e.g. impact respawns) expire on real time,
     // even while the HUD itself is hidden.
@@ -1015,6 +1109,7 @@ fn update_hud(
     text.0 = format!(
         "Stellar pocket system - bodies: {}  warp: {}x  {}\n\
          speed rel. to {}: {:.0} m/s (barycentric {:.0} m/s, {:.4} c)  sim t: {:.0} s\n\
+         FPS: {:.1} (rolling 60)  frame: {:.2} ms (p95 {:.2})  physics: {:.2} ms (p95 {:.2})\n\
          Click: capture mouse   W/S/A/D/R/F: thrust   Shift: boost   1-4: warp   P: pause   O: orbit lines on/off",
         state.world.bodies.len(),
         config.warp,
@@ -1024,6 +1119,11 @@ fn update_hud(
         barycentric_speed,
         barycentric_speed / stellar_engine::physics::C,
         state.world.sim_time_s,
+        perf.fps(),
+        perf.mean_frame_ms(),
+        perf.p95_frame_ms(),
+        perf.mean_physics_ms(),
+        perf.p95_physics_ms(),
     );
     if control.message_time > 0.0 {
         text.0.push_str(&format!("\n{}", control.message));

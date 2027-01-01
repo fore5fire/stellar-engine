@@ -1,0 +1,23 @@
+[package]
+name = "stellar-scripting"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Game-side Rhai scripting with hot reload for the Stellar engine: sandboxed engine, AssetServer-backed script watching, and a versioned binding API (ADR-0013)."
+
+[lib]
+name = "stellar_scripting"
+path = "src/lib.rs"
+
+[dependencies]
+# Latest 1.x on crates.io (verified with `cargo info rhai`). The `sync`
+# feature swaps Rhai's Rc-based internals for Arc so `Engine` and `AST`
+# are Send + Sync, which Bevy `Resource`s require.
+rhai = { version = "1", features = ["sync"] }
+# `file_watcher` enables Bevy's notify-based asset watching, which is what
+# makes script hot reload work. Feature unification means the whole
+# workspace's Bevy build gains the watcher; that is intentional.
+bevy = { workspace = true, features = ["file_watcher"] }
+serde.workspace = true
+thiserror.workspace = true

@@ -14,18 +14,23 @@
 //!
 //! Meshes and materials are built **once** and cached in
 //! [`BodyVisualAssets`]: a single unit sphere (icosphere) shared by all
-//! round bodies, a unit cuboid marker for ships, and a small deterministic
-//! palette of [`StandardMaterial`]s per [`Kind`]. Nothing is recreated per
-//! frame, and no asset is built per body — only per (kind, palette index).
+//! round bodies, a dedicated unit octahedron marker for ships, and a
+//! small deterministic palette of [`StandardMaterial`]s per [`Kind`].
+//! Nothing is recreated per frame, and no asset is built per body — only
+//! per (kind, palette index).
 //!
 //! Scale: meshes are unit-radius; a body's `Transform.scale` is its
-//! collision radius in metres. Stars get HDR emissive materials
+//! collision radius in metres, except the ship, whose visual is scaled
+//! by `radius * 0.6` (see [`visual_scale`]) so the chase camera frames
+//! it instead of filling the screen with one flat face. Stars get HDR emissive materials
 //! (`emissive` values well above 1.0) so they exceed the bloom threshold
 //! and desaturate to white under ACES tonemapping (see
 //! [`super::lighting`]). Planets/moons/dwarfs are shaded `StandardMaterial`s
 //! with distinct tints; asteroids and comets are dark, rough rock; the
 //! ship is a bright emissive marker so it stays findable in the dark.
 
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use crate::physics::{Body, BodyId, Kind, PhysicsWorld};
@@ -57,7 +62,8 @@ impl PhysicsState {
 pub struct BodyVisual {
     pub id: BodyId,
     pub kind: Kind,
-    /// Collision radius in metres; the visual is a unit mesh scaled by this.
+    /// Collision radius in metres; the visual is a unit mesh scaled by
+    /// [`visual_scale`] (full radius, except ships at `radius * 0.6`).
     pub radius_m: f32,
 }
 
@@ -67,7 +73,7 @@ pub struct BodyVisual {
 pub struct BodyVisualAssets {
     /// Unit-radius icosphere shared by every round body.
     pub sphere_mesh: Handle<Mesh>,
-    /// Unit cuboid used as the ship marker.
+    /// Unit octahedron used as the ship marker (scaled by `radius * 0.6`).
     pub ship_mesh: Handle<Mesh>,
     /// Per-kind material palettes in a fixed kind order, indexed by
     /// [`palette_index`]. A `Vec` (not `HashMap`) because `Kind` has no
@@ -143,8 +149,11 @@ pub fn material_for_kind(kind: Kind, index: usize) -> StandardMaterial {
             }
         }
         Kind::Ship => StandardMaterial {
-            base_color: Color::srgb(0.9, 0.85, 0.7),
-            emissive: LinearRgba::rgb(2.5, 2.0, 1.2),
+            // Bright orange/amber HDR emissive: unmistakably a ship and
+            // distinct from every planet/moon/dwarf tint (incl. the
+            // warm-brown planet tint) and from the beige this used to be.
+            base_color: Color::srgb(1.0, 0.45, 0.05),
+            emissive: LinearRgba::rgb(4.0, 1.2, 0.15),
             perceptual_roughness: 0.4,
             metallic: 0.3,
             ..default()
@@ -227,6 +236,66 @@ fn other_tints() -> [Color; 4] {
     ]
 }
 
+/// Visual scale (in metres) for a body of `kind` with collision `radius`.
+///
+/// Round bodies render at their full collision radius. The ship renders
+/// at `radius * 0.6`: a full-radius (40 m across) flat marker under a
+/// 40 m-behind chase camera filled the frame, while 0.6x keeps the
+/// collision radius honest for physics without dominating the view.
+/// Both the initial spawn transform and [`sync_body_transforms`] use
+/// this so they can never drift apart.
+pub fn visual_scale(kind: Kind, radius: f64) -> f32 {
+    let radius = radius.max(1.0) as f32;
+    if kind == Kind::Ship {
+        radius * 0.6
+    } else {
+        radius
+    }
+}
+
+/// Unit octahedron (vertices at ±X, ±Y, ±Z) with flat-shaded faces.
+///
+/// Bevy 0.20 has no octahedron primitive, so build it directly: each of
+/// the 8 triangular faces gets its own vertices/normals. Face winding is
+/// corrected against the face centroid so every normal points outward
+/// regardless of the hand-written triangle order.
+fn build_octahedron_mesh() -> Mesh {
+    let px = Vec3::new(1.0, 0.0, 0.0);
+    let nx = Vec3::new(-1.0, 0.0, 0.0);
+    let py = Vec3::new(0.0, 1.0, 0.0);
+    let ny = Vec3::new(0.0, -1.0, 0.0);
+    let pz = Vec3::new(0.0, 0.0, 1.0);
+    let nz = Vec3::new(0.0, 0.0, -1.0);
+    let faces: [[Vec3; 3]; 8] = [
+        [px, py, pz],
+        [pz, py, nx],
+        [nx, py, nz],
+        [nz, py, px],
+        [px, ny, nz],
+        [nz, ny, nx],
+        [nx, ny, pz],
+        [pz, ny, px],
+    ];
+    let mut positions = Vec::with_capacity(24);
+    let mut normals = Vec::with_capacity(24);
+    let mut uvs = Vec::with_capacity(24);
+    for mut face in faces {
+        let normal = (face[1] - face[0]).cross(face[2] - face[0]).normalize();
+        if normal.dot((face[0] + face[1] + face[2]) / 3.0) < 0.0 {
+            face.swap(1, 2);
+        }
+        let normal = (face[1] - face[0]).cross(face[2] - face[0]).normalize();
+        positions.extend_from_slice(&face);
+        normals.extend_from_slice(&[normal; 3]);
+        uvs.extend_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.5, 1.0)]);
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_indices(Indices::U32((0..24).collect()))
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+}
+
 fn build_assets(
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
@@ -239,7 +308,7 @@ fn build_assets(
         Ok(mesh) => meshes.add(mesh),
         Err(_) => meshes.add(Sphere::new(1.0).mesh().uv(32, 16)),
     };
-    let ship_mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+    let ship_mesh = meshes.add(build_octahedron_mesh());
     let mut map = Vec::new();
     for kind in [
         Kind::Star,
@@ -311,7 +380,7 @@ pub fn reconcile_body_visuals(
             MeshMaterial3d(material.clone()),
             // Initial transform is overwritten by sync_body_transforms in
             // the same frame (ordered after this system).
-            Transform::from_scale(Vec3::splat(radius)),
+            Transform::from_scale(Vec3::splat(visual_scale(body.kind, body.radius))),
         ));
     }
     // Despawn visuals whose body has left the world.
@@ -326,8 +395,9 @@ pub fn reconcile_body_visuals(
 
 /// Writes local-frame transforms for every [`BodyVisual`] from physics.
 ///
-/// Position comes from `FrameOrigin::to_local`; scale is the body's radius
-/// (unit mesh). Rotation is preserved — orientation animation is a game
+/// Position comes from `FrameOrigin::to_local`; scale is
+/// [`visual_scale`] of the body's radius (unit mesh; ships at 0.6x).
+/// Rotation is preserved — orientation animation is a game
 /// concern. Bodies that vanished keep their last transform until reconcile
 /// despawns them.
 pub fn sync_body_transforms(
@@ -341,7 +411,7 @@ pub fn sync_body_transforms(
             continue;
         };
         transform.translation = origin.to_local(body.position);
-        transform.scale = Vec3::splat(body.radius.max(1.0) as f32);
+        transform.scale = Vec3::splat(visual_scale(visual.kind, body.radius));
     }
 }
 
@@ -411,6 +481,40 @@ mod tests {
         assert!(rock.perceptual_roughness >= 0.95);
         let ship = material_for_kind(Kind::Ship, 0);
         assert!(max_channel(ship.emissive) > 1.0, "ship marker must glow");
+        // Orange/amber, not beige: red dominates, then green, then blue.
+        assert!(
+            ship.emissive.red > ship.emissive.green && ship.emissive.green > ship.emissive.blue,
+            "ship emissive must be orange/amber: {:?}",
+            ship.emissive
+        );
+        assert!(
+            ship.base_color.to_linear().red > ship.base_color.to_linear().green
+                && ship.base_color.to_linear().green > ship.base_color.to_linear().blue,
+            "ship base colour must be orange/amber"
+        );
+    }
+
+    #[test]
+    fn visual_scale_ships_are_sixty_percent() {
+        assert_eq!(visual_scale(Kind::Ship, 20.0), 12.0);
+        assert_eq!(visual_scale(Kind::Planet, 100_000.0), 100_000.0);
+        assert_eq!(visual_scale(Kind::Star, 7_000_000.0), 7_000_000.0);
+        // Radius floor: degenerate bodies still render at >= 1 m.
+        assert_eq!(visual_scale(Kind::Ship, 0.0), 0.6);
+    }
+
+    #[test]
+    fn headless_ship_sync_uses_sixty_percent_scale() {
+        let mut app = make_app(vec![body(Kind::Ship, 20.0)]);
+        app.update();
+        app.update();
+        let scales: Vec<Vec3> = app
+            .world_mut()
+            .query_filtered::<&Transform, With<BodyVisual>>()
+            .iter(app.world())
+            .map(|t| t.scale)
+            .collect();
+        assert_eq!(scales, vec![Vec3::splat(12.0)]);
     }
 
     #[test]

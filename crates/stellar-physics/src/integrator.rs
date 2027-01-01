@@ -234,14 +234,14 @@ fn consume_external(bodies: &mut [Body]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics::{BodyId, Kind};
+    use crate::{BodyId, Kind};
     use std::f64::consts::PI;
 
     fn two_body() -> Vec<Body> {
         // Central mass + test particle in a circular orbit, r = 1e9 m.
         let m = 2.0e30;
         let r = 1.0e9;
-        let v = (crate::physics::G * m / r).sqrt();
+        let v = (crate::G * m / r).sqrt();
         vec![
             Body::new(BodyId(1), "star", Kind::Star, m, 1.0e7),
             Body::new(BodyId(2), "planet", Kind::Planet, 1.0, 1.0e6),
@@ -271,8 +271,8 @@ mod tests {
         let m_total = m_central + m_test;
         let r_peri = a * (1.0 - e);
         // Vis-viva at periapsis: v^2 = G*M_total*(2/r_peri - 1/a).
-        let v_rel = (crate::physics::G * m_total * (2.0 / r_peri - 1.0 / a)).sqrt();
-        let period = 2.0 * PI * (a.powi(3) / (crate::physics::G * m_total)).sqrt();
+        let v_rel = (crate::G * m_total * (2.0 / r_peri - 1.0 / a)).sqrt();
+        let period = 2.0 * PI * (a.powi(3) / (crate::G * m_total)).sqrt();
         let mut star = Body::new(BodyId(1), "star", Kind::Star, m_central, 1.0e7);
         star.position = Vec3d::new(-(m_test / m_total) * r_peri, 0.0, 0.0);
         star.velocity = Vec3d::new(0.0, -(m_test / m_total) * v_rel, 0.0);
@@ -298,7 +298,7 @@ mod tests {
         let mut bodies = two_body();
         let m: f64 = bodies[0].mass;
         let r: f64 = 1.0e9;
-        let period = 2.0 * PI * (r.powi(3) / (crate::physics::G * m)).sqrt();
+        let period = 2.0 * PI * (r.powi(3) / (crate::G * m)).sqrt();
         let cfg = StepConfig {
             softening: 0.0,
             ..Default::default()
@@ -405,7 +405,7 @@ mod tests {
         // 1e-3 (in these units, i.e. relative to the O(1) separation scale)
         // catches sign/order errors in the pair loop that two-body tests
         // miss. eps = 0 and dt = period/2000 as specified in the brief.
-        let m = 1.0 / crate::physics::G;
+        let m = 1.0 / crate::G;
         let v1 = Vec3d::new(0.4662036850, 0.4323657300, 0.0);
         let make = |id: u64, pos: Vec3d, vel: Vec3d| {
             let mut b = Body::new(BodyId(id), "body", Kind::Other, m, 0.0);
@@ -476,7 +476,7 @@ mod tests {
         // final-kick acceleration gives exactly the same arithmetic as
         // recomputing it. Covers both integrator flavours.
         for integrator in [Integrator::Yoshida4, Integrator::Leapfrog2] {
-            let period = 2.0 * PI * ((1.0e9f64).powi(3) / (crate::physics::G * 2.0e30)).sqrt();
+            let period = 2.0 * PI * ((1.0e9f64).powi(3) / (crate::G * 2.0e30)).sqrt();
             let dt = period / 200.0;
             let cfg = StepConfig {
                 integrator,
@@ -501,7 +501,7 @@ mod tests {
         // Mutating a position between steps must not reuse stale cached
         // accelerations: the next cached step must match a fresh step from
         // the same mutated state.
-        let period = 2.0 * PI * ((1.0e9f64).powi(3) / (crate::physics::G * 2.0e30)).sqrt();
+        let period = 2.0 * PI * ((1.0e9f64).powi(3) / (crate::G * 2.0e30)).sqrt();
         let dt = period / 200.0;
         let cfg = StepConfig {
             softening: 0.0,

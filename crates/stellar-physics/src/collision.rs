@@ -220,7 +220,7 @@ impl CollisionGrid {
             max_small_radius: 0.0,
         };
         for body in bodies {
-            if !(body.radius > 0.0) || !body.radius.is_finite() {
+            if body.radius <= 0.0 || !body.radius.is_finite() {
                 continue;
             }
             let snapshot = BodySnapshot {
@@ -379,7 +379,7 @@ fn dda_cells(from: Vec3d, to: Vec3d) -> Vec<CellKey> {
         } else {
             (2, t_max.2)
         };
-        if !(t <= 1.0) {
+        if t.is_nan() || t > 1.0 {
             break;
         }
         match axis {
@@ -491,18 +491,18 @@ pub fn earliest_impact(world: &PhysicsWorld, ship_id: BodyId, dt: f64) -> Option
         let body = world.get(candidate)?;
         let d0 = ship.position - body.position;
         let delta = (ship.velocity - body.velocity) * dt;
-        if let Some(hit) = time_of_impact(d0, delta, ship.radius + body.radius) {
-            if earliest.as_ref().is_none_or(|(s, _)| hit.s < *s) {
-                earliest = Some((
-                    hit.s,
-                    CollisionEvent {
-                        body: candidate,
-                        toi_s: hit.s * dt,
-                        normal: hit.normal,
-                        relative_speed: (ship.velocity - body.velocity).length(),
-                    },
-                ));
-            }
+        if let Some(hit) = time_of_impact(d0, delta, ship.radius + body.radius)
+            && earliest.as_ref().is_none_or(|(s, _)| hit.s < *s)
+        {
+            earliest = Some((
+                hit.s,
+                CollisionEvent {
+                    body: candidate,
+                    toi_s: hit.s * dt,
+                    normal: hit.normal,
+                    relative_speed: (ship.velocity - body.velocity).length(),
+                },
+            ));
         }
     }
     earliest.map(|(_, event)| event)
@@ -511,7 +511,7 @@ pub fn earliest_impact(world: &PhysicsWorld, ship_id: BodyId, dt: f64) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics::{C, Kind};
+    use crate::{C, Kind};
 
     const R: f64 = 20.0;
 

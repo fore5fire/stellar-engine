@@ -17,6 +17,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format check
         run: cargo fmt --all --check
+      - name: Clippy (physics, all targets)
+        run: cargo clippy -p stellar-physics --all-targets -- -D warnings
+      - name: Physics tests (Bevy-free, headless)
+        run: cargo test -p stellar-physics
       - name: Clippy (engine, all targets)
         run: cargo clippy -p stellar-engine --all-targets -- -D warnings
       - name: Engine tests (headless, no GPU needed)

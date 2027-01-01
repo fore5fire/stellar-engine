@@ -1,7 +1,11 @@
 # ADR-0001: Crate split for engine, physics kernel, and demo
 
-- **Status:** Proposed (needs a worker to split the workspace, wire CI checks,
-  and prove the boundaries compile/test as specified)
+- **Status:** Accepted — physics kernel extracted to `crates/stellar-physics`
+  (Bevy-free, enforced by Cargo); `stellar-engine` re-exports it as
+  `stellar_engine::physics` and `stellar-demo` is unchanged. CI now runs
+  `cargo test`/`cargo clippy` for `stellar-physics` without building Bevy.
+  Remaining verification items (plugin smoke test, demo data-file loading)
+  are still open.
 - **Date:** 2027-01-01
 - **Supersedes:** initial two-crate layout described in `PLAN.md` (engine +
   demo) — refine, do not discard.

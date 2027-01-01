@@ -5052,6 +5052,16 @@ dependencies = [
  "bevy",
  "glam 0.34.4",
  "serde",
+ "stellar-physics",
+ "thiserror 2.0.30",
+]
+
+[[package]]
+name = "stellar-physics"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.4",
+ "serde",
  "thiserror 2.0.30",
 ]
 

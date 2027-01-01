@@ -10,8 +10,12 @@
 //! period of ~2 h at the given stellar masses (1.2e29 + 3.0e28 kg).
 //! Kepler's third law makes those two mutually inconsistent (3.0e7 m
 //! would give a ~5.4-minute period), so the semi-major axis is derived
-//! from the 2 h period — the requirement the tests enforce — and the
-//! initial separation is a*(1 - e) ≈ 2.0e8 m at periapsis.
+//! from the 2 h period — the requirement the tests enforce. For the
+//! total mass 1.5e29 kg that gives a ≈ 2.36e8 m, periapsis
+//! a*(1 - e) ≈ 2.01e8 m and apastron a*(1 + e) ≈ 2.71e8 m at e = 0.15.
+//! Every planet's periapsis is therefore placed outside the binary
+//! apastron plus a 2.5e7 m margin (enforced by
+//! `planet_periapsides_clear_of_binary_apastron`).
 
 use std::f64::consts::PI;
 
@@ -159,12 +163,14 @@ struct PlanetSpec {
 }
 
 const PLANETS: &[PlanetSpec] = &[
-    PlanetSpec { name: "Veyra",   a: 1.20e8, e: 0.03, incl_deg:  1.0, radius: 2.4e5, mass: 8.0e23, moons: 1, phase: 2.6 },
-    PlanetSpec { name: "Ondine",  a: 1.60e8, e: 0.05, incl_deg: -2.0, radius: 3.0e5, mass: 2.0e24, moons: 0, phase: 0.4 },
-    PlanetSpec { name: "Corvina", a: 2.10e8, e: 0.02, incl_deg:  0.5, radius: 8.0e5, mass: 5.0e25, moons: 4, phase: 4.6 },
-    PlanetSpec { name: "Thalia",  a: 2.70e8, e: 0.06, incl_deg:  2.5, radius: 6.5e5, mass: 2.0e25, moons: 2, phase: 1.7 },
-    PlanetSpec { name: "Kestrel", a: 3.30e8, e: 0.08, incl_deg: -1.5, radius: 3.5e5, mass: 6.0e24, moons: 2, phase: 5.9 },
-    PlanetSpec { name: "Sirocco", a: 4.00e8, e: 0.04, incl_deg:  3.0, radius: 4.5e5, mass: 1.2e25, moons: 3, phase: 3.1 },
+    // Periapsides a*(1-e): 2.985e8, 3.610e8, 4.704e8, 5.700e8, 7.104e8,
+    // 8.730e8 m — all outside the binary apastron (2.714e8 m) + 2.5e7 m.
+    PlanetSpec { name: "Veyra",   a: 3.00e8, e: 0.005, incl_deg:  1.0, radius: 2.4e5, mass: 8.0e23, moons: 1, phase: 2.6 },
+    PlanetSpec { name: "Ondine",  a: 3.80e8, e: 0.05, incl_deg: -2.0, radius: 3.0e5, mass: 2.0e24, moons: 0, phase: 0.4 },
+    PlanetSpec { name: "Corvina", a: 4.80e8, e: 0.02, incl_deg:  0.5, radius: 8.0e5, mass: 5.0e25, moons: 4, phase: 4.6 },
+    PlanetSpec { name: "Thalia",  a: 6.00e8, e: 0.05, incl_deg:  2.5, radius: 6.5e5, mass: 2.0e25, moons: 2, phase: 1.7 },
+    PlanetSpec { name: "Kestrel", a: 7.40e8, e: 0.04, incl_deg: -1.5, radius: 3.5e5, mass: 6.0e24, moons: 2, phase: 5.9 },
+    PlanetSpec { name: "Sirocco", a: 9.00e8, e: 0.03, incl_deg:  3.0, radius: 4.5e5, mass: 1.2e25, moons: 3, phase: 3.1 },
 ];
 
 /// The binary stars: (name, mass kg, radius m).
@@ -225,8 +231,10 @@ pub fn build_pocket_system() -> PhysicsWorld {
 
     for (spec, (planet_pos, planet_vel)) in PLANETS.iter().zip(planet_states.iter()) {
         for k in 0..spec.moons {
-            // Distance 3-8 planetary radii, prograde circular orbit.
-            let dist = spec.radius * rng.range(3.0, 8.0);
+            // Distance 3.6-8 planetary radii (floor keeps every moon
+            // orbit > 3.5 radii, clear of the planet's Roche/overlap
+            // zone), prograde circular orbit.
+            let dist = spec.radius * rng.range(3.6, 8.0);
             // Phases spaced around the orbit so moons never start stacked.
             let phase = (k as f64) * 2.0 * PI / spec.moons as f64
                 + rng.range(-0.3, 0.3);
@@ -266,10 +274,12 @@ pub fn build_pocket_system() -> PhysicsWorld {
         ));
     }
 
-    // -- Asteroid belt between the 2nd and 3rd planets.
+    // -- Asteroid belt between the 2nd and 3rd planets (Ondine apastron
+    //    3.99e8 m, Corvina periapsis 4.70e8 m): periapsis >= 4.18e8 m and
+    //    apastron <= 4.69e8 m, so belt orbits never cross either planet.
     for i in 0..200 {
-        let a = rng.range(1.72e8, 1.98e8);
-        let e = rng.range(0.02, 0.12);
+        let a = rng.range(4.20e8, 4.60e8);
+        let e = rng.range(0.005, 0.02);
         let incl = rng.range(-4.0, 4.0).to_radians();
         let phase = rng.range(0.0, 2.0 * PI);
         let (pos, vel) = keplerian_to_state(G * m_stars, a, e, incl, phase);
@@ -286,11 +296,13 @@ pub fn build_pocket_system() -> PhysicsWorld {
     }
 
     // -- Dwarf planets: 20 in a Kuiper-like belt, 5 scattered eccentric.
+    //    All semi-major axes in 5.5e8..9.5e8 m and every periapsis
+    //    >= 3.85e8 m (well outside the binary apastron, 2.71e8 m).
     for i in 0..25 {
         let (a, e) = if i < 20 {
-            (rng.range(2.5e8, 4.5e8), rng.range(0.0, 0.15))
+            (rng.range(5.5e8, 8.0e8), rng.range(0.0, 0.08))
         } else {
-            (rng.range(2.5e8, 4.5e8), rng.range(0.30, 0.60))
+            (rng.range(7.0e8, 9.5e8), rng.range(0.25, 0.45))
         };
         let incl = rng.range(-5.0, 5.0).to_radians();
         let phase = rng.range(0.0, 2.0 * PI);
@@ -307,12 +319,13 @@ pub fn build_pocket_system() -> PhysicsWorld {
         ));
     }
 
-    // -- Comets: perihelion inside the inner system, aphelion in the
-    //    outer belt. a and e are derived from the chosen perihelion and
-    //    aphelion distances so both bounds hold by construction.
+    // -- Comets: perihelion >= 3.0e8 m (outside the binary apastron,
+    //    2.71e8 m), aphelion >= 6.0e8 m. a and e are derived from the
+    //    chosen perihelion and aphelion distances so both bounds hold
+    //    by construction.
     for i in 0..8 {
-        let peri = rng.range(4.0e7, 9.0e7);
-        let aph = rng.range(3.6e8, 4.4e8);
+        let peri = rng.range(3.0e8, 4.5e8);
+        let aph = rng.range(6.0e8, 1.1e9);
         let a = 0.5 * (peri + aph);
         let e = (aph - peri) / (aph + peri);
         let incl = rng.range(-8.0, 8.0).to_radians();
@@ -630,12 +643,12 @@ mod tests {
             .zip(PLANETS.iter())
         {
             assert!(
-                (1.2e8..=4.0e8).contains(&spec.a),
+                (3.0e8..=9.0e8).contains(&spec.a),
                 "{} semi-major axis {} outside spec range",
                 spec.name,
                 spec.a
             );
-            assert!(spec.e <= 0.08, "{} e = {}", spec.name, spec.e);
+            assert!(spec.e <= 0.05, "{} e = {}", spec.name, spec.e);
             assert!(
                 spec.incl_deg.abs() <= 3.0,
                 "{} inclination {} deg",
@@ -666,6 +679,58 @@ mod tests {
         }
     }
 
+    /// Every planet's periapsis must clear the binary apastron by at
+    /// least 2.5e7 m. The apastron is computed from the *built* stars
+    /// (relative vis-viva semi-major axis, times 1 + BINARY_ECCENTRICITY),
+    /// not from the design constants, so the check tracks the actual
+    /// initial conditions.
+    #[test]
+    fn planet_periapsides_clear_of_binary_apastron() {
+        let world = build_pocket_system();
+        let stars: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Star)
+            .collect();
+        assert_eq!(stars.len(), 2);
+        let m_total = stars[0].mass + stars[1].mass;
+        let rel_pos = stars[1].position - stars[0].position;
+        let rel_vel = stars[1].velocity - stars[0].velocity;
+        let a_bin = 1.0 / (2.0 / rel_pos.length() - rel_vel.length_squared() / (G * m_total));
+        let apastron = a_bin * (1.0 + BINARY_ECCENTRICITY);
+        for spec in PLANETS {
+            let periapsis = spec.a * (1.0 - spec.e);
+            assert!(
+                periapsis > apastron + 2.5e7,
+                "{} periapsis {periapsis:.3e} not > binary apastron {apastron:.3e} + 2.5e7 m",
+                spec.name
+            );
+        }
+    }
+
+    /// Every moon's orbit radius (distance to its planet at t=0; moons
+    /// are circular) must exceed 3.5 planetary radii.
+    #[test]
+    fn every_moon_orbit_radius_exceeds_3p5_planetary_radii() {
+        let world = build_pocket_system();
+        for body in world.bodies.iter().filter(|b| b.kind == Kind::Moon) {
+            let parent_name = body.name.split(' ').next().unwrap();
+            let planet = world
+                .bodies
+                .iter()
+                .find(|b| b.kind == Kind::Planet && b.name == parent_name)
+                .unwrap_or_else(|| panic!("moon {} has no planet parent", body.name));
+            let d = body.position.distance(planet.position);
+            assert!(
+                d > 3.5 * planet.radius,
+                "{} orbit radius {d:.3e} not > 3.5 x {} radius {:.3e}",
+                body.name,
+                planet.name,
+                planet.radius
+            );
+        }
+    }
+
     #[test]
     fn moons_are_parent_offsets_within_3_to_8_radii() {
         let world = build_pocket_system();
@@ -688,8 +753,8 @@ mod tests {
             for moon in by_parent.get(spec.name).map(Vec::as_slice).unwrap_or(&[]) {
                 let d = moon.position.distance(planet.position);
                 assert!(
-                    d >= 3.0 * spec.radius && d <= 8.0 * spec.radius,
-                    "{} distance to {} is {:.3e}, outside 3-8 radii ({:.3e})",
+                    d >= 3.5 * spec.radius && d <= 8.0 * spec.radius,
+                    "{} distance to {} is {:.3e}, outside 3.5-8 radii ({:.3e})",
                     moon.name,
                     spec.name,
                     d,
@@ -703,6 +768,22 @@ mod tests {
     #[test]
     fn dwarfs_and_comets_within_spec() {
         let world = build_pocket_system();
+        let stars: Vec<&Body> = world
+            .bodies
+            .iter()
+            .filter(|b| b.kind == Kind::Star)
+            .collect();
+        let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
+        // Recover (a, e) from (r, v) about the barycentre via vis-viva
+        // and the energy/angular-momentum eccentricity formula.
+        let orbit = |body: &Body| -> (f64, f64) {
+            let r = body.position.length();
+            let a = semi_major_axis_from_state(body, m_stars);
+            let h = body.position.cross(body.velocity).length();
+            let energy = 0.5 * body.velocity.length_squared() - G * m_stars / r;
+            let e2 = 1.0 + 2.0 * energy * h * h / (G * m_stars).powi(2);
+            (a, e2.max(0.0).sqrt())
+        };
         for body in world.bodies.iter().filter(|b| b.kind == Kind::DwarfPlanet) {
             assert!(
                 (1.5e4..=6.0e4).contains(&body.radius),
@@ -710,45 +791,40 @@ mod tests {
                 body.name,
                 body.radius
             );
-            // Belt a is 2.5e8..4.5e8 by construction; check via energy.
-            let stars: Vec<&Body> = world
-                .bodies
-                .iter()
-                .filter(|b| b.kind == Kind::Star)
-                .collect();
-            let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
-            let a = semi_major_axis_from_state(body, m_stars);
+            let (a, e) = orbit(body);
             assert!(
-                (2.5e8..=4.5e8).contains(&a),
-                "{} semi-major axis {a:.3e} outside belt",
+                (5.5e8..=9.5e8).contains(&a),
+                "{} semi-major axis {a:.3e} outside 5.5-9.5e8 m",
                 body.name
+            );
+            assert!(
+                a * (1.0 - e) > 3.5e8,
+                "{} periapsis {:.3e} inside 3.5e8 m (binary apastron zone)",
+                body.name,
+                a * (1.0 - e)
+            );
+            assert!(
+                a * (1.0 + e) < 1.4e9,
+                "{} apastron {:.3e} beyond 1.4e9 m",
+                body.name,
+                a * (1.0 + e)
             );
         }
         for body in world.bodies.iter().filter(|b| b.kind == Kind::Comet) {
-            let stars: Vec<&Body> = world
-                .bodies
-                .iter()
-                .filter(|b| b.kind == Kind::Star)
-                .collect();
-            let m_stars: f64 = stars.iter().map(|b| b.mass).sum();
-            let r = body.position.length();
-            let a = semi_major_axis_from_state(body, m_stars);
-            // Eccentricity from energy/angular momentum: e^2 = 1 + 2 E h^2/(mu^2).
-            let h = body.position.cross(body.velocity).length();
-            let energy = 0.5 * body.velocity.length_squared() - G * m_stars / r;
-            let e2 = 1.0 + 2.0 * energy * h * h / (G * m_stars).powi(2);
-            let e = e2.max(0.0).sqrt();
-            assert!(e > 0.6, "{} eccentricity {e:.3} not highly eccentric", body.name);
+            let (a, e) = orbit(body);
+            assert!(e > 0.1, "{} eccentricity {e:.3} not eccentric", body.name);
             let peri = a * (1.0 - e);
             let aph = a * (1.0 + e);
+            // Built perihelion range is 3.0e8..4.5e8 m; allow recovery
+            // slack from the centre-of-mass recentring.
             assert!(
-                peri < 1.2e8,
-                "{} perihelion {peri:.3e} not inside inner system",
+                peri >= 2.95e8,
+                "{} perihelion {peri:.3e} below 2.9e8 m floor",
                 body.name
             );
             assert!(
-                (3.6e8..=4.4e8).contains(&aph),
-                "{} aphelion {aph:.3e} outside outer belt",
+                aph >= 6.0e8,
+                "{} aphelion {aph:.3e} below 6.0e8 m floor",
                 body.name
             );
         }
@@ -766,9 +842,31 @@ mod tests {
         for body in world.bodies.iter().filter(|b| b.kind == Kind::Asteroid) {
             let a = semi_major_axis_from_state(body, m_stars);
             assert!(
-                (1.72e8..=1.98e8).contains(&a),
-                "{} semi-major axis {a:.3e} outside belt",
+                (4.2e8..=4.6e8).contains(&a),
+                "{} semi-major axis {a:.3e} outside belt 4.2-4.6e8 m",
                 body.name
+            );
+            // Belt eccentricity is built <= 0.02, keeping periapsis
+            // above Ondine's apastron (3.99e8 m) and apastron below
+            // Corvina's periapsis (4.70e8 m); assert those separations
+            // directly from the recovered orbit.
+            let r = body.position.length();
+            let h = body.position.cross(body.velocity).length();
+            let energy = 0.5 * body.velocity.length_squared() - G * m_stars / r;
+            let e2 = 1.0 + 2.0 * energy * h * h / (G * m_stars).powi(2);
+            let e = e2.max(0.0).sqrt();
+            assert!(e <= 0.04, "{} eccentricity {e:.3} above 0.04", body.name);
+            assert!(
+                a * (1.0 - e) > 4.1e8,
+                "{} periapsis {:.3e} too close to Ondine",
+                body.name,
+                a * (1.0 - e)
+            );
+            assert!(
+                a * (1.0 + e) < 4.7e8,
+                "{} apastron {:.3e} too close to Corvina",
+                body.name,
+                a * (1.0 + e)
             );
             assert!(
                 body.mass >= MIN_GRAVITATING_MASS,
@@ -843,5 +941,180 @@ mod tests {
                 pos.length()
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Headless stability soak tests.
+    //
+    // Requirements (PLAN.md / docs/demo-system.md): the pocket system must
+    // last "at least a couple hours" of simulated time and "not visibly
+    // collapse". These tests integrate the *built* system with the real
+    // kernel (`PhysicsWorld::step`, Yoshida-4, `recommended_softening`)
+    // and periodically check escape / overlap / energy / finiteness.
+    // Checks run only every `check_every` steps: the O(N^2) overlap and
+    // potential-energy scans are negligible at that cadence, which is what
+    // keeps the 2-hour run fast in a debug (opt-level 1) build.
+    // -----------------------------------------------------------------------
+
+    use stellar_engine::physics::{StepConfig, potential_energy};
+
+    /// Total (softened-potential + kinetic) energy, J. Uses the same
+    /// Plummer softening as the integrator, per docs/research/integrator.md
+    /// §3 — an unsoftened potential would show spurious "drift".
+    fn total_energy(world: &PhysicsWorld, eps: f64) -> f64 {
+        world.bodies.iter().map(Body::kinetic_energy).sum::<f64>()
+            + potential_energy(&world.bodies, eps)
+    }
+
+    /// Periodic sanity checks for a soak run: body count and planet count
+    /// unchanged, no NaN/infinite state, no body beyond 2e9 m from the
+    /// barycentre, and no pair of bodies overlapping (all pairs, including
+    /// moon/planet and ship/planet). Panics with the offending body(ies),
+    /// distance and sim time so a genuine destabilisation is diagnosable
+    /// rather than hidden behind a bare count.
+    fn assert_state_sane(world: &PhysicsWorld, initial_body_count: usize, sim_time_s: f64) {
+        assert_eq!(
+            world.bodies.len(),
+            initial_body_count,
+            "body count changed at t={sim_time_s:.1} s: {} -> {}",
+            initial_body_count,
+            world.bodies.len()
+        );
+        assert_eq!(
+            count(world, Kind::Planet),
+            6,
+            "planet count changed at t={sim_time_s:.1} s"
+        );
+        let barycentre = world.centre_of_mass();
+        for body in &world.bodies {
+            assert!(
+                body.position.x.is_finite()
+                    && body.position.y.is_finite()
+                    && body.position.z.is_finite()
+                    && body.velocity.x.is_finite()
+                    && body.velocity.y.is_finite()
+                    && body.velocity.z.is_finite(),
+                "{} has non-finite state at t={sim_time_s:.1} s: pos={:?} vel={:?}",
+                body.name,
+                body.position,
+                body.velocity
+            );
+            let d = body.position.distance(barycentre);
+            assert!(
+                d < 2.0e9,
+                "{} escaped: {:.3e} m from barycentre at t={sim_time_s:.1} s (limit 2e9 m)",
+                body.name,
+                d
+            );
+        }
+        for i in 0..world.bodies.len() {
+            for j in (i + 1)..world.bodies.len() {
+                let d = world.bodies[i].position.distance(world.bodies[j].position);
+                assert!(
+                    d > world.bodies[i].radius + world.bodies[j].radius,
+                    "{} and {} overlap at t={sim_time_s:.1} s: distance {:.1} m <= radii sum {:.1} m",
+                    world.bodies[i].name,
+                    world.bodies[j].name,
+                    d,
+                    world.bodies[i].radius + world.bodies[j].radius
+                );
+            }
+        }
+    }
+
+    struct SoakResult {
+        initial_energy: f64,
+        final_energy: f64,
+        max_drift: f64,
+        steps: usize,
+    }
+
+    /// Integrate a freshly built pocket system for `duration_s` at fixed
+    /// `dt`, checking state sanity and energy drift every `check_every`
+    /// steps (and at the final step). Returns the energy bookkeeping so
+    /// callers can report measured drift.
+    fn run_soak(dt: f64, duration_s: f64, check_every: usize, max_energy_drift: f64) -> SoakResult {
+        let mut world = build_pocket_system();
+        let eps = recommended_softening(&world);
+        let config = StepConfig {
+            softening: eps,
+            ..Default::default()
+        };
+        let initial_body_count = world.bodies.len();
+        let initial_energy = total_energy(&world, eps);
+        assert!(
+            initial_energy.is_finite() && initial_energy != 0.0,
+            "initial energy {initial_energy} is not finite/non-zero"
+        );
+        assert_state_sane(&world, initial_body_count, 0.0);
+
+        let steps = (duration_s / dt).round() as usize;
+        assert!(
+            (steps as f64 * dt - duration_s).abs() < 1.0e-9 * duration_s,
+            "dt={dt} does not divide duration {duration_s} into whole steps"
+        );
+        let mut max_drift = 0.0f64;
+        for step in 1..=steps {
+            world.step(dt, &config);
+            if step % check_every == 0 || step == steps {
+                let sim_time_s = step as f64 * dt;
+                assert_state_sane(&world, initial_body_count, sim_time_s);
+                let energy = total_energy(&world, eps);
+                let drift = (energy - initial_energy).abs() / initial_energy.abs();
+                max_drift = max_drift.max(drift);
+                assert!(
+                    drift < max_energy_drift,
+                    "energy drift {drift:.3e} exceeds {max_energy_drift:.3e} at step {step} \
+                     (t={sim_time_s:.1} s): E={energy:.6e} J vs E0={initial_energy:.6e} J"
+                );
+            }
+        }
+        SoakResult {
+            initial_energy,
+            final_energy: total_energy(&world, eps),
+            max_drift,
+            steps,
+        }
+    }
+
+    /// Fast CI guard: 10 minutes of sim time at dt=1 s (600 steps) with a
+    /// tight 1e-4 relative energy-drift bound. This is the short-horizon
+    /// stand-in for the ignored 2-hour soak below (the full binary period
+    /// is 7200 s, which at dt=1 s would be 7200 steps); it exercises the
+    /// same kernel path and catches integrator/softening regressions in
+    /// seconds while the long test is run on demand in release mode.
+    #[test]
+    fn ten_minutes_energy_drift_below_1e_minus_4() {
+        let result = run_soak(1.0, 600.0, 60, 1.0e-4);
+        let final_drift = (result.final_energy - result.initial_energy).abs()
+            / result.initial_energy.abs();
+        eprintln!(
+            "ten_minutes: steps={} E0={:.6e} J E={:.6e} J max_drift={:.3e} final_drift={:.3e}",
+            result.steps, result.initial_energy, result.final_energy, result.max_drift, final_drift
+        );
+        assert!(final_drift < 1.0e-4, "final energy drift {final_drift:.3e} >= 1e-4");
+    }
+
+    /// Two-hour stability soak: 7200 s of sim time at dt=5.0 s (1440
+    /// steps, 1440 steps per binary period). The pocket system must not
+    /// visibly collapse: no escape beyond 2e9 m from the barycentre, no
+    /// overlapping pair, <0.1% total-energy drift, 6 planets and the
+    /// original body count intact, no NaN state.
+    ///
+    /// Ignored in the default (debug) test run so CI stays fast — run it
+    /// explicitly, in release mode, with:
+    ///
+    ///     CARGO_TARGET_DIR=/tmp/stellar-target cargo test --release -p stellar-demo -- --ignored stability_2h
+    #[test]
+    #[ignore = "2-hour (7200 s sim) soak: run in release with -- --ignored stability_2h"]
+    fn stability_2h() {
+        let result = run_soak(5.0, 7200.0, 60, 1.0e-3);
+        let final_drift = (result.final_energy - result.initial_energy).abs()
+            / result.initial_energy.abs();
+        eprintln!(
+            "stability_2h: steps={} E0={:.6e} J E={:.6e} J max_drift={:.3e} final_drift={:.3e}",
+            result.steps, result.initial_energy, result.final_energy, result.max_drift, final_drift
+        );
+        assert!(final_drift < 1.0e-3, "final energy drift {final_drift:.3e} >= 1e-3 (0.1%)");
     }
 }

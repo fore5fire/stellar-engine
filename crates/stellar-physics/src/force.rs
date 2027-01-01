@@ -9,7 +9,7 @@
 //! compensated summation is needed when N grows.
 
 use super::{G, Vec3d};
-use crate::physics::Body;
+use crate::Body;
 
 /// Compute gravitational accelerations for all bodies. Returns a `Vec`
 /// aligned with `bodies`. External accelerations (thrust) are *not* included

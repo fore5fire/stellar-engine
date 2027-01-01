@@ -7,9 +7,12 @@
 //! (`cull_mode: Front`, so only interior faces are drawn) with an
 //! `unlit`, fog-disabled [`StandardMaterial`]. The texture is generated
 //! procedurally at startup — black sky with a few thousand deterministic
-//! bright points, varying brightness and a blue/white/warm tint — so no
-//! asset files are needed and the field is reproducible from a seed
-//! (see [`generate_starfield_texture`]).
+//! stars drawn as small discs (3x3 or 5x5 px with radial falloff), with
+//! magnitude variation in brightness *and* disc size plus a blue/white/
+//! warm tint — so no asset files are needed and the field is reproducible
+//! from a seed (see [`generate_starfield_texture`]). Single-pixel stars
+//! on a low-resolution texture stretched across a small sphere read as
+//! radial streaks; discs on a large sphere do not.
 //!
 //! The sphere is **not** parented to the world. [`follow_camera`] copies
 //! the primary camera's translation onto the starfield entity every frame
@@ -34,24 +37,30 @@
 //!   fog is camera-based (`DistanceFog` on the camera), so a material
 //!   that opted out is the only way to keep the sky crisp.
 //! * Stars are a 2D texture on a sphere, not 3D points: no per-star
-//!   twinkle, no magnitude-dependent angular size, and poles are
-//!   pinched by the equirectangular mapping. Acceptable for a background;
-//!   a shader/instanced-point field is a possible upgrade if needed.
+//!   twinkle, and poles are pinched by the equirectangular mapping.
+//!   Magnitude-dependent size is baked into the texture (3x3 vs 5x5 px
+//!   discs); a shader/instanced-point field is a possible upgrade if
+//!   needed.
 
 use bevy::prelude::*;
 use bevy::asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, Face, TextureDimension, TextureFormat};
 
 /// Local-space radius of the starfield sphere, in metres. Keep this
-/// below every camera's far plane used by the game.
-pub const STARFIELD_RADIUS: f32 = 900.0;
+/// below every camera's far plane used by the game (the demo's is
+/// 1e11 m, so 1e8 m leaves three orders of magnitude of headroom).
+/// A small sphere (900 m) stretched a 1024x512 texture over a tiny
+/// solid angle of screen space and made stars read as radial streaks;
+/// at 1e8 m the texture is spread over the whole sky at angular
+/// resolution the disc stars were drawn for.
+pub const STARFIELD_RADIUS: f32 = 1.0e8;
 
 /// Default texture size in pixels (equirectangular).
-pub const DEFAULT_TEXTURE_WIDTH: u32 = 1024;
-pub const DEFAULT_TEXTURE_HEIGHT: u32 = 512;
+pub const DEFAULT_TEXTURE_WIDTH: u32 = 2048;
+pub const DEFAULT_TEXTURE_HEIGHT: u32 = 1024;
 
 /// Number of stars drawn into the default texture.
-pub const DEFAULT_STAR_COUNT: usize = 4_000;
+pub const DEFAULT_STAR_COUNT: usize = 8_000;
 
 /// Marker for the starfield entity.
 #[derive(Component, Debug)]
@@ -100,9 +109,11 @@ impl SplitMix64 {
 ///
 /// Pure and deterministic in `(width, height, star_count, seed)`: the
 /// same inputs always produce the same bytes, which the tests rely on.
-/// The background is black; stars are 1–2 pixel points with brightness
-/// falling off sharply (a few bright, most faint) and a tint drawn from
-/// blue-white / white / warm.
+/// The background is black; each star is a small disc (3x3 px for faint
+/// stars, 5x5 px for bright ones) with brightness falling off from the
+/// core (a few bright, most faint) and a tint drawn from blue-white /
+/// white / warm. The disc radius is the magnitude variation in size
+/// that a single-pixel star cannot express.
 pub fn generate_starfield_data(
     width: u32,
     height: u32,
@@ -125,17 +136,27 @@ pub fn generate_starfield_data(
             v if v < 0.7 => (1.0, 1.0, 1.0),    // white
             _ => (1.0, 0.9, 0.7),               // warm
         };
-        // Draw a 1x1 core plus a faint 3x3 halo for brighter stars.
-        let halo = if brightness > 0.5 { 1 } else { 0 };
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
-                let d = dx.abs() + dy.abs();
-                if d > halo {
-                    continue;
+        // Draw a disc: radius 1 (3x3 bounding box) for most stars, radius
+        // 2 (5x5) for the brightest, with falloff by Euclidean distance
+        // from the core. Brightness (from the magnitude distribution)
+        // therefore drives both peak intensity and apparent size.
+        let disc_radius: i32 = if brightness > 0.8 { 2 } else { 1 };
+        for dy in -disc_radius..=disc_radius {
+            for dx in -disc_radius..=disc_radius {
+                let d2 = dx * dx + dy * dy;
+                if d2 > disc_radius * disc_radius {
+                    continue; // corners of the bounding box: keep it a disc
                 }
                 let px = ((x as i32 + dx).rem_euclid(width as i32)) as usize;
                 let py = ((y as i32 + dy).rem_euclid(height as i32)) as usize;
-                let falloff = if d == 0 { 1.0 } else { 0.35 };
+                let falloff = match d2 {
+                    0 => 1.0,
+                    1 => 0.55,
+                    2 => 0.35,
+                    4 => 0.25,
+                    5 => 0.15,
+                    _ => 0.1,
+                };
                 let i = (py * width as usize + px) * 4;
                 data[i] = blend(data[i], (r * intensity * falloff).round() as u8);
                 data[i + 1] = blend(data[i + 1], (g * intensity * falloff).round() as u8);
@@ -184,7 +205,8 @@ fn spawn_starfield(
 ) {
     // UV sphere (not icosphere) so the equirectangular texture maps
     // without distortion seams beyond the pole pinch documented above.
-    let mesh = meshes.add(Sphere::new(1.0).mesh().uv(64, 32));
+    // 128x64 segments keep the mesh faceting invisible at 1e8 m radius.
+    let mesh = meshes.add(Sphere::new(1.0).mesh().uv(128, 64));
     let material = StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(images.add(generate_starfield_texture(
@@ -278,6 +300,19 @@ mod tests {
         assert!(lit > 100, "expected many lit pixels, got {lit}");
         // Most pixels remain black background.
         assert!(lit < 256 * 128 / 2);
+    }
+
+    #[test]
+    fn stars_are_discs_not_single_pixels() {
+        // Every star draws at least a 3x3 bounding-box disc (5 px), so
+        // the lit-pixel count must comfortably exceed the star count.
+        // A single-pixel-per-star field would give lit <= star_count.
+        let data = generate_starfield_data(256, 128, 200, 7);
+        let lit = data
+            .chunks_exact(4)
+            .filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
+            .count();
+        assert!(lit > 200 * 3, "stars must be discs: lit={lit}");
     }
 
     #[test]

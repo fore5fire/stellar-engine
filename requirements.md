@@ -43,6 +43,7 @@
 [x] game agnostic engine supports pluggable, composable, optional systems
 [ ] first game's assets from https://github.com/BachNewton/space-game-assets/releases
 [ ] Networking with a dedicated server (not peer-to-peer host) using ~/src/tanks networking as inspiration for a consistent stack: one transport layer supporting both best-effort (unreliable, low-latency) and guaranteed (reliable, ordered) packets over the same connection, with a deterministic-simulation-friendly lockstep or authoritative-server model decided in an ADR before implementation
+[ ] Game-side scripting language for content designers (separate layer from engine and game code): build scenes and interactions, tweak combat, flight model, etc. — most foreseeable content knobs exposed. Script changes hot-reload without a code build/restart (embedded VM + file-watch reload, ADR-0013). Engine exposes a binding API; the game layer owns the VM and reload. As needs grow, extend the language with better primitives tailored to the game.
 
 
  Use 16 glimmer subagents to build an engine for realistic space sims using bevy. We should use high precision 3rd or 4th order integrated n-body gravity

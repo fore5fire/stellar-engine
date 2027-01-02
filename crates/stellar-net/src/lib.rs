@@ -24,8 +24,8 @@
 //! only ever encoded at the wire boundary — authoritative state
 //! stays unquantized `f64`.
 
-pub mod interpolate;
 pub mod interest;
+pub mod interpolate;
 pub mod protocol;
 pub mod quantize;
 pub mod rate_limit;

@@ -25,8 +25,8 @@ pub mod cutscene;
 pub mod dock;
 pub mod orbit;
 pub mod perf;
-pub mod replay;
 pub mod render;
+pub mod replay;
 pub mod snapshot;
 
 pub use physics::collision::{CollisionEvent, CollisionGrid, Hit, earliest_impact, time_of_impact};

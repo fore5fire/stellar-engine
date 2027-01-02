@@ -10,10 +10,8 @@ const WEAPON: ModuleId = ModuleId(2);
 
 fn combat_state() -> CombatState {
     let mut ship = ShipRecord::default();
-    ship.modules.insert(
-        HULL,
-        ModuleRecord::new(HULL, ModuleKind::Hull, 100.0),
-    );
+    ship.modules
+        .insert(HULL, ModuleRecord::new(HULL, ModuleKind::Hull, 100.0));
     ship.modules.insert(
         WEAPON,
         ModuleRecord::new(WEAPON, ModuleKind::Weapon { hardpoint: 0 }, 20.0),
@@ -111,12 +109,7 @@ fn module_destruction_without_overflow_preserves_hull() {
 #[test]
 fn hull_destruction_marks_ship_destroyed_and_ignores_later_hits() {
     let mut state = combat_state();
-    state
-        .ships
-        .get_mut(&TARGET)
-        .unwrap()
-        .shields
-        .online = false;
+    state.ships.get_mut(&TARGET).unwrap().shields.online = false;
 
     let outcome = state.apply_damage(&damage_event(100.0, None)).unwrap();
     assert_eq!(outcome.hull_damage, 100.0);

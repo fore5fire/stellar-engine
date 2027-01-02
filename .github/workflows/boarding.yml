@@ -1,0 +1,29 @@
+name: Boarding and Life Support
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  boarding-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: boarding-ubuntu
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libudev-dev pkg-config
+      - name: Boarding tests
+        run: cargo test -p stellar-demo boarding
+      - name: Life-support tests
+        run: cargo test -p stellar-demo life_support

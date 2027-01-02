@@ -312,13 +312,21 @@ fn main() {
     // borrow above is dead by here, so `world` can become mutable.
     let mut world = world;
     let station_spec = StationSpec {
+        // Demo framing: put the station in the ship's parking orbit
+        // (6 planetary radii) slightly ahead in phase, so it is a few
+        // kilometres away and clearly visible instead of a sub-pixel
+        // dot hundreds of km away. Same orbit => same period, so the
+        // separation stays roughly constant.
+        orbit_radius_radii: 6.0,
+        mean_anomaly: 0.91,
+        radius: 200.0,
         // The contact solver parks the ship at station.radius +
-        // ship.radius (140 m) from the centre; the default port sits
+        // ship.radius (220 m) from the centre; the default port sits
         // at 150 m, so the PLAN example 0.5 m distance gate is
-        // unreachable in play. 15 m covers contact parking; the
+        // unreachable in play. 250 m covers contact parking; the
         // speed/angle gates and dwell stay at the PLAN defaults.
         ports: vec![station::DockPort {
-            max_distance: 15.0,
+            max_distance: 250.0,
             ..Default::default()
         }],
         ..StationSpec::default()

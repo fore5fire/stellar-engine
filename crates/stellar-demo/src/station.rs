@@ -257,7 +257,8 @@ pub fn port_world_velocity(station: &Body, _port: &DockPort) -> Vec3d {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StationSpec {
     /// Parking-orbit semi-major axis, in planetary radii. Must be
-    /// 3–4 (low orbit).
+    /// 3–8 (low orbit; the demo places the station in the ship's
+    /// 6-radius parking orbit so it is nearby and visible).
     pub orbit_radius_radii: f64,
     /// Orbital eccentricity. Must be `<= 0.01`.
     pub eccentricity: f64,
@@ -313,8 +314,8 @@ pub fn build_station_orbit(planet: &Body, spec: &StationSpec) -> Body {
     assert!(planet.mass > 0.0, "parent planet mass must be positive");
     assert!(planet.radius > 0.0, "parent planet radius must be positive");
     assert!(
-        (3.0..=4.0).contains(&spec.orbit_radius_radii),
-        "station orbit_radius_radii {} outside 3-4 planetary radii",
+        (3.0..=8.0).contains(&spec.orbit_radius_radii),
+        "station orbit_radius_radii {} outside 3-8 planetary radii",
         spec.orbit_radius_radii
     );
     assert!(

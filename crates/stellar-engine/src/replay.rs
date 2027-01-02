@@ -215,14 +215,14 @@ impl ReplayBundle {
     /// Validate record/checkpoint boundaries relative to `initial_step`.
     pub fn validate_at(&self, initial_step: u64) -> Result<(), ReplayError> {
         self.validate_shape()?;
-        if let Some(first) = self.records.first() {
-            if first.step != initial_step {
-                return Err(ReplayError::StepMismatch {
-                    index: 0,
-                    expected: initial_step,
-                    actual: first.step,
-                });
-            }
+        if let Some(first) = self.records.first()
+            && first.step != initial_step
+        {
+            return Err(ReplayError::StepMismatch {
+                index: 0,
+                expected: initial_step,
+                actual: first.step,
+            });
         }
         let final_step = self
             .records
@@ -382,10 +382,10 @@ impl ReplayBundle {
         }
         validate_digest(&self.initial.state_sha256)?;
         validate_digest(&self.content_digest)?;
-        if let Some(trace) = &self.event_trace_file {
-            if trace.is_empty() {
-                return Err(invalid_log("event_trace_file must not be empty"));
-            }
+        if let Some(trace) = &self.event_trace_file
+            && trace.is_empty()
+        {
+            return Err(invalid_log("event_trace_file must not be empty"));
         }
         if !self.step.dt.is_finite() || self.step.dt <= 0.0 {
             return Err(ReplayError::NonFinite {
@@ -408,12 +408,12 @@ impl ReplayBundle {
         }
         if let Some(advance) = &self.step.advance {
             for (name, value) in [("contact", &advance.contact), ("filter", &advance.filter)] {
-                if let Some(value) = value {
-                    if !value.is_object() {
-                        return Err(invalid_log(format!(
-                            "step.advance.{name} must be an object"
-                        )));
-                    }
+                if let Some(value) = value
+                    && !value.is_object()
+                {
+                    return Err(invalid_log(format!(
+                        "step.advance.{name} must be an object"
+                    )));
                 }
             }
         }
@@ -442,19 +442,19 @@ impl ReplayBundle {
         let mut previous_checkpoint: Option<u64> = None;
         for (index, checkpoint) in self.checkpoints.iter().enumerate() {
             validate_digest(&checkpoint.state_sha256)?;
-            if let Some(file) = &checkpoint.snapshot_file {
-                if file.is_empty() {
-                    return Err(invalid_log(format!(
-                        "checkpoint {index} snapshot_file must not be empty"
-                    )));
-                }
+            if let Some(file) = &checkpoint.snapshot_file
+                && file.is_empty()
+            {
+                return Err(invalid_log(format!(
+                    "checkpoint {index} snapshot_file must not be empty"
+                )));
             }
-            if let Some(previous) = previous_checkpoint {
-                if checkpoint.step <= previous {
-                    return Err(invalid_log(format!(
-                        "checkpoint steps must be strictly increasing at index {index}"
-                    )));
-                }
+            if let Some(previous) = previous_checkpoint
+                && checkpoint.step <= previous
+            {
+                return Err(invalid_log(format!(
+                    "checkpoint steps must be strictly increasing at index {index}"
+                )));
             }
             previous_checkpoint = Some(checkpoint.step);
         }
@@ -1270,10 +1270,15 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in padded.chunks_exact(64) {
+    let (blocks, rest) = padded.as_chunks::<64>();
+    debug_assert!(
+        rest.is_empty(),
+        "padded SHA-256 input must be block aligned"
+    );
+    for block in blocks {
         let mut words = [0u32; 64];
-        for (index, word) in block.chunks_exact(4).enumerate().take(16) {
-            words[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (index, word) in block.as_chunks::<4>().0.iter().enumerate().take(16) {
+            words[index] = u32::from_be_bytes(*word);
         }
         for index in 16..64 {
             let s0 = words[index - 15].rotate_right(7)
@@ -1315,7 +1320,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
 
     let mut digest = [0u8; 32];
-    for (chunk, word) in digest.chunks_exact_mut(4).zip(state) {
+    for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         chunk.copy_from_slice(&word.to_be_bytes());
     }
     digest

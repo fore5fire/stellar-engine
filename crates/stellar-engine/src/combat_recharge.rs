@@ -146,9 +146,11 @@ mod tests {
         tick_shields(&mut offline, 10.0, 1.0);
         assert_eq!(offline, before);
 
-        let mut ship = ShipRecord::default();
-        ship.shields = bank();
-        ship.destroyed = true;
+        let mut ship = ShipRecord {
+            shields: bank(),
+            destroyed: true,
+            ..Default::default()
+        };
         let before = ship.clone();
         tick_ship(&mut ship, 10.0, 1.0);
         assert_eq!(ship, before);

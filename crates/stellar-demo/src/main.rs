@@ -41,6 +41,7 @@ mod hud_widgets;
 mod intent;
 mod intent_gamepad;
 mod life_support;
+mod localization;
 mod mining;
 mod mining_physics;
 mod net_client;

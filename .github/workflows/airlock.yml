@@ -1,0 +1,29 @@
+name: Airlock
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  airlock-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: airlock-ubuntu
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libudev-dev pkg-config
+      - name: Physics airlock tests
+        run: cargo test -p stellar-physics airlock
+      - name: Demo airlock tests
+        run: cargo test -p stellar-demo airlock

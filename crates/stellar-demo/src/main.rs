@@ -22,6 +22,7 @@
 //!   two-body orbit about its nearest massive body, drawn as markers.
 //! - --screenshot PATH: capture one frame after ~3 s and exit.
 
+mod airlock;
 mod audio;
 mod bindings_input;
 mod biomes;
@@ -49,12 +50,14 @@ mod star_profiles;
 mod station;
 mod station_visual;
 mod surface_walk;
+mod suit_hud;
 mod system;
 mod terrain;
 mod terrain_biomes;
 mod terrain_chunks;
 mod terrain_mesh;
 mod textures;
+mod vehicles;
 
 use intent::{
     ShipIntent, apply_intent, apply_thrust, keyboard_intent, mouse_capture, mouse_intent,

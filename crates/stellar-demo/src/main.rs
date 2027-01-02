@@ -25,7 +25,9 @@
 mod audio;
 mod bindings_input;
 mod biomes;
+mod dialogue;
 mod economy;
+mod factions;
 mod formations;
 mod guidance;
 mod hud_nav;

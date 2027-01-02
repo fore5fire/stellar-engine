@@ -432,6 +432,11 @@ fn main() {
             LightingPlugin,
             DockPlugin,
             ScriptingPlugin,
+            // DefaultPlugins already includes Bevy's AudioPlugin because
+            // the workspace enables Bevy's `audio` feature. Register the
+            // procedural content assets and engine mixing policy after it.
+            audio::AudioPlugin,
+            stellar_engine::audio::AudioPlugin,
         ))
         .add_systems(Startup, (setup, load_ship_model, populate_dock_ports))
         .add_systems(

@@ -36,6 +36,7 @@ mod intent;
 mod intent_gamepad;
 mod mining;
 mod mining_physics;
+mod net_client;
 mod npc;
 mod perf_harness;
 mod quests;

@@ -1,0 +1,38 @@
+name: Networking
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: net-ubuntu
+      - name: Build networking crates
+        run: cargo build -p stellar-net -p stellar-server
+      - name: Test networking crates
+        run: cargo test -p stellar-net -p stellar-server
+
+  wasm-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: net-wasm
+      - name: WASM check (stellar-net)
+        run: cargo check -p stellar-net --target wasm32-unknown-unknown

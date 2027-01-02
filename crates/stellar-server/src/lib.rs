@@ -46,6 +46,7 @@
 //! cannot diverge from the original run through clamping or
 //! duplicate/invalid inputs.
 
+pub mod session;
 pub mod tick;
 
 use std::f64::consts::PI;

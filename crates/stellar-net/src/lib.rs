@@ -28,6 +28,7 @@ pub mod interpolate;
 pub mod interest;
 pub mod protocol;
 pub mod quantize;
+pub mod rate_limit;
 pub mod transport;
 
 pub use protocol::{

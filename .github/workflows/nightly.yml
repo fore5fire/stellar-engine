@@ -1,0 +1,69 @@
+name: Nightly
+
+on:
+  schedule:
+    # Run the full nightly checks every day.
+    - cron: "17 2 * * *"
+    # Run release-candidate builds on Mondays.
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libudev-dev pkg-config
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy (physics, all targets)
+        run: cargo clippy -p stellar-physics --all-targets -- -D warnings
+      - name: Clippy (engine, all targets)
+        run: cargo clippy -p stellar-engine --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+
+  wasm-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+      - name: WASM check (demo)
+        run: cargo check -p stellar-demo --target wasm32-unknown-unknown
+
+  # The weekly cron invokes this job; the daily cron does not.
+  release-candidate:
+    if: github.event.schedule == '23 4 * * 1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release candidate (${{ matrix.target }})
+        run: cargo build --release -p stellar-demo --target ${{ matrix.target }}

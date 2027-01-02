@@ -31,6 +31,7 @@ mod guidance;
 mod hud_nav;
 mod intent;
 mod intent_gamepad;
+mod npc;
 mod perf_harness;
 mod quests;
 mod save;

@@ -98,6 +98,12 @@ struct EjectaSink {
     mass_kg: f64,
     momentum: Vec3d,                    // kg m/s, absolute frame
 }
+
+struct InventoryLedger {
+    mass_kg: f64,
+    momentum: Vec3d,
+    contents: BTreeMap<ResourceId, f64>,
+}
 ```
 
 `ResourceId` and `ToolId` are content ids, not physics enums. Use
@@ -261,11 +267,12 @@ future non-zero relative vent velocity must be an explicit deterministic
 f64 input and must be included in sink momentum; never draw it randomly.
 The ship radius is unchanged, and no position or orbit is re-derived.
 
-`extract_mass(source, ship, dm, rho_extracted)` and
-`eject_mass(ship, dm, v_eject)` must reject missing/equal ids, non-positive
-or non-finite mass/density, `dm >= source mass`, and any non-finite result
-without mutation. The mining wrapper additionally checks the radius-floor
-and cargo invariants. Every successful mass/radius mutation clears
+`extract_mass(source, ship, dm, rho_extracted)` must reject missing/equal
+ids, non-positive or non-finite mass/density, `dm >= source mass`, and any
+non-finite result without mutation. `eject_mass(ship, dm, v_eject)` must
+reject a missing ship, non-positive/non-finite mass, non-finite velocity,
+`dm >= ship mass`, and any non-finite result without mutation. The mining
+wrapper additionally checks the radius-floor and cargo invariants. Every successful mass/radius mutation clears
 `AccelCache` explicitly: the current cache validity check looks at
 positions and softening, not masses, so a mass-only edit would otherwise
 reuse stale gravity. The next contact broad phase must use the new radius.

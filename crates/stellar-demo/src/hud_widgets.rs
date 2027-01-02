@@ -369,11 +369,11 @@ mod tests {
         assert_eq!(format_scan_readout(None), "SCAN no record");
         assert_eq!(
             format_scan_readout(Some(&scan_record(0))),
-            "SCAN body 7  unknown  next detect  0/3 stages"
+            "SCAN body 7  unknown  next Detect  0/3 stages"
         );
         assert_eq!(
             format_scan_readout(Some(&scan_record(2))),
-            "SCAN body 7  surveyed  next detailed  2/3 stages"
+            "SCAN body 7  surveyed  next Detailed  2/3 stages"
         );
         assert_eq!(
             format_scan_readout(Some(&scan_record(3))),

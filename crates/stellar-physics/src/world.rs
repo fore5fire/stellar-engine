@@ -158,7 +158,10 @@ impl PhysicsWorld {
     /// Invalidate cached accelerations. `pub(crate)`: used by the
     /// contact/attachment trial-integration loops after rollbacks and
     /// state edits that bypass `remove`/`merge`.
-    pub(crate) fn clear_accel_cache(&mut self) {
+    /// Invalidate cached gravity accelerations. Call after any change
+    /// that alters body mass, radius, or positions outside the normal
+    /// integrator step (spawning, removal, mining mass loss, teleports).
+    pub fn clear_accel_cache(&mut self) {
         self.accel_cache.clear();
     }
 

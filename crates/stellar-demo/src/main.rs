@@ -29,9 +29,11 @@ mod economy;
 mod formations;
 mod guidance;
 mod hud_nav;
-mod mining;
+mod hud_widgets;
 mod intent;
 mod intent_gamepad;
+mod mining;
+mod mining_physics;
 mod npc;
 mod perf_harness;
 mod quests;
@@ -42,6 +44,7 @@ mod station;
 mod station_visual;
 mod system;
 mod terrain;
+mod terrain_mesh;
 mod textures;
 
 use intent::{

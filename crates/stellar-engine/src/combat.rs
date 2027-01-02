@@ -348,19 +348,18 @@ pub fn apply_damage(ship: &mut ShipRecord, event: &DamageEvent) -> DamageOutcome
         outcome.destroyed_module = Some(target_id);
     }
 
-    if overflow > 0.0 {
-        if let Some(hull_id) = hull_id {
-            if let Some(hull) = ship.modules.get_mut(&hull_id) {
-                let hull_hp = nonnegative_finite(hull.hp);
-                let hull_applied = overflow.min(hull_hp);
-                hull.hp = hull_hp - hull_applied;
-                outcome.hull_damage = hull_applied;
-                if hull.hp <= 0.0 {
-                    hull.online = false;
-                    ship.destroyed = true;
-                    outcome.destroyed_hull = true;
-                }
-            }
+    if overflow > 0.0
+        && let Some(hull_id) = hull_id
+        && let Some(hull) = ship.modules.get_mut(&hull_id)
+    {
+        let hull_hp = nonnegative_finite(hull.hp);
+        let hull_applied = overflow.min(hull_hp);
+        hull.hp = hull_hp - hull_applied;
+        outcome.hull_damage = hull_applied;
+        if hull.hp <= 0.0 {
+            hull.online = false;
+            ship.destroyed = true;
+            outcome.destroyed_hull = true;
         }
     }
 
@@ -477,8 +476,10 @@ mod tests {
 
     #[test]
     fn combat_state_serde_round_trip() {
-        let mut state = CombatState::default();
-        state.next_shot_id = 42;
+        let mut state = CombatState {
+            next_shot_id: 42,
+            ..Default::default()
+        };
         state.ships.insert(BodyId(7), test_ship());
 
         let json = serde_json::to_string(&state).unwrap();

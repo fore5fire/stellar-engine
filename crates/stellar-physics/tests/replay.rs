@@ -102,8 +102,7 @@ fn world_bitwise_eq(a: &PhysicsWorld, b: &PhysicsWorld) -> bool {
     a.bodies.len() == b.bodies.len()
         && a.step_count == b.step_count
         && f64_bitwise_eq(a.sim_time_s, b.sim_time_s)
-        && a
-            .bodies
+        && a.bodies
             .iter()
             .zip(b.bodies.iter())
             .all(|(a, b)| body_bitwise_eq(a, b))
@@ -139,10 +138,7 @@ fn assert_world_bitwise_eq(expected: &PhysicsWorld, actual: &PhysicsWorld) {
         actual.bodies.len(),
         "body count differs"
     );
-    assert_eq!(
-        expected.step_count, actual.step_count,
-        "step count differs"
-    );
+    assert_eq!(expected.step_count, actual.step_count, "step count differs");
     assert_eq!(
         expected.sim_time_s.to_bits(),
         actual.sim_time_s.to_bits(),
@@ -151,11 +147,7 @@ fn assert_world_bitwise_eq(expected: &PhysicsWorld, actual: &PhysicsWorld) {
         actual.sim_time_s
     );
 
-    for (index, (expected, actual)) in expected
-        .bodies
-        .iter()
-        .zip(actual.bodies.iter())
-        .enumerate()
+    for (index, (expected, actual)) in expected.bodies.iter().zip(actual.bodies.iter()).enumerate()
     {
         assert_eq!(expected.id, actual.id, "body {index} id differs");
         assert_eq!(

@@ -26,6 +26,7 @@
 
 pub mod protocol;
 pub mod quantize;
+pub mod transport;
 
 pub use protocol::{
     ALPN, Datagram, DecodeError, DecodeOutcome, EncodeError, Hello, InputFrame, MAX_FRAME_LEN,

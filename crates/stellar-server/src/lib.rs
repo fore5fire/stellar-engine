@@ -46,6 +46,8 @@
 //! cannot diverge from the original run through clamping or
 //! duplicate/invalid inputs.
 
+pub mod tick;
+
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};

@@ -25,6 +25,7 @@
 //! stays unquantized `f64`.
 
 pub mod interpolate;
+pub mod interest;
 pub mod protocol;
 pub mod quantize;
 pub mod transport;

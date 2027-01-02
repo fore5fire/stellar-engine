@@ -25,6 +25,7 @@ pub mod cutscene;
 pub mod dock;
 pub mod orbit;
 pub mod perf;
+pub mod replay;
 pub mod render;
 pub mod snapshot;
 

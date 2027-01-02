@@ -1,0 +1,55 @@
+name: Replay Determinism
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: replay-ubuntu
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libudev-dev pkg-config
+      - name: Physics replay/determinism tests
+        run: cargo test -p stellar-physics --test replay
+      - name: Engine replay/determinism tests
+        run: cargo test -p stellar-engine replay_determinism
+
+  # Run the same-target replay invariants on the other release platforms.
+  # Each matrix leg compares runs within that leg; it does not compare
+  # floating-point state across different targets.
+  replay-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Physics replay/determinism tests (${{ matrix.target }})
+        run: cargo test -p stellar-physics --test replay --target ${{ matrix.target }}
+      - name: Engine replay/determinism tests (${{ matrix.target }})
+        run: cargo test -p stellar-engine --target ${{ matrix.target }} replay_determinism

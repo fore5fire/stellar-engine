@@ -23,10 +23,13 @@
 //! - --screenshot PATH: capture one frame after ~3 s and exit.
 
 mod airlock;
+mod airlock_hud;
 mod audio;
 mod bindings_input;
 mod biomes;
 mod boarding;
+mod boarding_hud;
+mod combat_feedback;
 mod dialogue;
 mod economy;
 mod eva;
@@ -56,6 +59,7 @@ mod terrain;
 mod terrain_biomes;
 mod terrain_chunks;
 mod terrain_mesh;
+mod terrain_minimap;
 mod textures;
 mod vehicle_hud;
 mod vehicles;

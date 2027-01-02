@@ -647,13 +647,17 @@ pub fn sync_body_transforms(
     assets: Option<Res<BodyVisualAssets>>,
     mut lod: ResMut<BodyLodStates>,
     cameras: Query<(&Transform, &Projection), (With<Camera3d>, Without<BodyVisual>)>,
-    mut query: Query<(&BodyVisual, &mut Transform, &mut Mesh3d)>,
+    // `Mesh3d` is optional: entities whose visual is a loaded glTF scene
+    // (the player ship) have no `Mesh3d` after `attach_ship_model`
+    // removes the procedural marker. Requiring it here would skip those
+    // entities entirely and leave their Transform at the spawn value.
+    mut query: Query<(&BodyVisual, &mut Transform, Option<&mut Mesh3d>)>,
 ) {
     let (Some(state), Some(assets)) = (state, assets) else {
         return;
     };
     let camera = first_camera(&cameras);
-    for (visual, mut transform, mut mesh) in &mut query {
+    for (visual, mut transform, mesh) in &mut query {
         let Some(body) = state.body(visual.id) else {
             continue;
         };
@@ -672,9 +676,11 @@ pub fn sync_body_transforms(
             &origin,
             camera,
         );
-        let target = assets.mesh_for(visual.kind, tier);
-        if mesh.0 != *target {
-            mesh.0 = target.clone();
+        if let Some(mut mesh) = mesh {
+            let target = assets.mesh_for(visual.kind, tier);
+            if mesh.0 != *target {
+                mesh.0 = target.clone();
+            }
         }
     }
 }

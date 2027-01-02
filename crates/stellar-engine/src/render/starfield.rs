@@ -83,7 +83,7 @@ const MAG_COUNT_SLOPE: f32 = 0.4;
 const BRIGHT_MAGNITUDE_CUTOFF: f32 = 2.0;
 /// Fraction of stars placed on/near the Milky Way great circle
 /// (the rest are uniform over the sphere).
-pub const MILKY_WAY_FRACTION: f32 = 0.45;
+pub const MILKY_WAY_FRACTION: f32 = 0.25;
 /// Half-width of the Milky Way band, in radians.
 const MILKY_WAY_WIDTH: f32 = 0.18;
 /// Brightening (in magnitudes) applied to band stars: the band is
@@ -92,7 +92,7 @@ const BAND_BRIGHTENING: f32 = 0.5;
 /// Fraction of band stars lying behind a dust lane.
 const DUST_FRACTION: f32 = 0.25;
 /// Dimming (in magnitudes) applied to dust-lane stars (plus reddening).
-const DUST_DIMMING: f32 = 1.2;
+const DUST_DIMMING: f32 = 0.8;
 
 /// Marker for the starfield entity.
 #[derive(Component, Debug)]
@@ -157,37 +157,37 @@ pub fn spectral_class_for_magnitude(magnitude: f32) -> SpectralClass {
         m if m < 0.8 => SpectralClass {
             label: "O",
             temperature_k: 40_000.0,
-            rgb: (0.55, 0.68, 1.00),
+            rgb: (0.65, 0.75, 1.00),
         },
         m if m < 1.5 => SpectralClass {
             label: "B",
             temperature_k: 12_000.0,
-            rgb: (0.70, 0.82, 1.00),
+            rgb: (0.75, 0.85, 1.00),
         },
         m if m < 2.3 => SpectralClass {
             label: "A",
             temperature_k: 9_500.0,
-            rgb: (0.84, 0.90, 1.00),
+            rgb: (0.88, 0.92, 1.00),
         },
         m if m < 3.2 => SpectralClass {
             label: "F",
             temperature_k: 7_200.0,
-            rgb: (0.96, 0.97, 1.00),
+            rgb: (0.97, 0.97, 1.00),
         },
         m if m < 4.2 => SpectralClass {
             label: "G",
             temperature_k: 5_800.0,
-            rgb: (1.00, 0.93, 0.83),
+            rgb: (1.00, 0.97, 0.92),
         },
         m if m < 5.2 => SpectralClass {
             label: "K",
             temperature_k: 4_400.0,
-            rgb: (1.00, 0.81, 0.62),
+            rgb: (1.00, 0.90, 0.80),
         },
         _ => SpectralClass {
             label: "M",
             temperature_k: 3_200.0,
-            rgb: (1.00, 0.68, 0.47),
+            rgb: (1.00, 0.82, 0.70),
         },
     }
 }

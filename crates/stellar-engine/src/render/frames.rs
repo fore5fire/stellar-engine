@@ -106,7 +106,10 @@ impl FramePose {
     /// Creates a pose from a barycentric origin and a
     /// frame-local → barycentric rotation.
     pub fn new(origin: Vec3d, rotation: Quatd) -> Self {
-        Self { origin, rotation }
+        Self {
+            origin,
+            rotation: rotation.normalize(),
+        }
     }
 
     /// The [`FrameId::System`] pose: barycentric origin, identity

@@ -685,9 +685,11 @@ pub fn sync_body_transforms(
     }
 }
 
-/// Converts a physics `Quatd` to Bevy's f32 `Quat`, component-wise.
+/// Converts a physics `Quatd` to Bevy's f32 `Quat` and renormalizes.
+/// The f32 cast can leave the quaternion slightly non-unit; Bevy
+/// `Transform::rotation` expects a unit quaternion.
 pub fn quat_from_quatd(q: Quatd) -> Quat {
-    Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32)
+    Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32).normalize()
 }
 
 /// Deterministic spin period (seconds, 4-24 h) for a body, derived from
@@ -1188,11 +1190,14 @@ mod tests {
 
     #[test]
     fn quat_from_quatd_converts_componentwise() {
+        let q = Quatd::from_xyzw(0.5, -0.5, 0.25, 0.75);
         assert_eq!(
-            quat_from_quatd(Quatd::from_xyzw(0.5, -0.5, 0.25, 0.75)),
-            Quat::from_xyzw(0.5, -0.5, 0.25, 0.75)
+            quat_from_quatd(q),
+            Quat::from_xyzw(0.5, -0.5, 0.25, 0.75).normalize()
         );
         assert_eq!(quat_from_quatd(Quatd::IDENTITY), Quat::IDENTITY);
+        // Even a non-unit input becomes a unit quaternion.
+        assert!((quat_from_quatd(q).length() - 1.0).abs() < 1.0e-6);
     }
 
     #[test]

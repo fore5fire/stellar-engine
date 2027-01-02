@@ -380,7 +380,7 @@ fn build_dock_assets(
 }
 
 fn quatd_to_quat(q: Quatd) -> Quat {
-    Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32)
+    Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32).normalize()
 }
 
 /// Spawns a marker for every registry port whose carrier exists in

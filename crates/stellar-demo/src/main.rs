@@ -315,21 +315,22 @@ fn main() {
     // borrow above is dead by here, so `world` can become mutable.
     let mut world = world;
     let station_spec = StationSpec {
-        // Demo framing: put the station in the ship's parking orbit
-        // (6 planetary radii) slightly ahead in phase, so it is a few
-        // kilometres away and clearly visible instead of a sub-pixel
-        // dot hundreds of km away. Same orbit => same period, so the
-        // separation stays roughly constant.
-        orbit_radius_radii: 6.0,
-        mean_anomaly: 0.91,
-        radius: 200.0,
-        // The contact solver parks the ship at station.radius +
-        // ship.radius (220 m) from the centre; the default port sits
-        // at 150 m, so the PLAN example 0.5 m distance gate is
-        // unreachable in play. 250 m covers contact parking; the
-        // speed/angle gates and dwell stay at the PLAN defaults.
+        // Demo framing: place the station slightly inside the ship's
+        // parking orbit (5.9 vs 6.0 planetary radii) at the SAME phase
+        // as the ship. That puts it ~24 km ahead along the ship ->
+        // planet view line, so it is inside the opening chase-cam
+        // frustum and large enough to recognise (~45 px), instead of a
+        // sub-pixel dot hundreds of km away or a tangential offset
+        // outside the frame.
+        orbit_radius_radii: 5.9,
+        mean_anomaly: 0.9,
+        radius: 300.0,
+        // Port on the +X hull surface, just outside the 300 m radius;
+        // contact parking (320 m from centre) leaves the ship ~30 m
+        // from the port, inside the 100 m capture gate.
         ports: vec![station::DockPort {
-            max_distance: 250.0,
+            local_offset: Vec3d::new(350.0, 0.0, 0.0),
+            max_distance: 100.0,
             ..Default::default()
         }],
         ..StationSpec::default()
@@ -835,12 +836,16 @@ fn attach_ship_model(
         parent.spawn((
             PointLight {
                 color: Color::srgb(1.0, 0.9, 0.78),
-                intensity: 60_000_000.0,
-                range: 200.0,
+                // Brighter and placed above/behind the ship (toward the
+                // chase camera) so the camera-facing hull is lit; the
+                // previous below-and-behind offset left the visible
+                // faces in shadow.
+                intensity: 120_000_000.0,
+                range: 300.0,
                 shadow_maps_enabled: false,
                 ..default()
             },
-            Transform::from_xyz(-1.0, -0.7, -2.0),
+            Transform::from_xyz(0.0, 2.0, -4.0),
         ));
     });
     commands

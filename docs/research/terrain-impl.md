@@ -39,9 +39,9 @@ slice:
   lookup, normals, and generation tests, but no chunk renderer or probe
   backend. Its grid has no persisted checksum/header metadata, and its
   normal is nearest-node based rather than the query-point central
-  difference required by ADR-0015. Its generation helpers also use the
-  default size/step constants; make dimensions profile-driven when the
-  grid is generalized.
+  difference described by the terrain brief. Its generation helpers also
+  use the default size/step constants; make dimensions profile-driven when
+  the grid is generalized.
 - The current `Collider` is sphere-only and the current frame module is a
   skeleton. Land the ADR-0011 sphere `SurfaceProbe`, suit micro-solver,
   attitude support, and full `SurfaceAnchor`/`FrameId::Surface` behavior
@@ -52,8 +52,9 @@ slice:
   Use a dry shore/wetland material for the first slice; pooled water and
   shoreline flooding remain deferred. Move provisional thresholds into
   per-body content as the ADR requires.
-- Where `docs/research/terrain.md` differs numerically from ADR-0015, use
-  the ADR: 2049 nodes/side and skirt depth `max(8 m, 2 * lod_step)`.
+- Use the actual `terrain.rs` grid (2049 nodes/side, 2048 cells) and
+  ADR-0015's skirt formula, `max(8 m, 2 * lod_step)`, where the research
+  brief's numeric summaries differ.
 - Resolve the frame/anchor contract before writing transform code. Keep
   the authored patch anchor fixed for the first slice if chunk transforms
   are to be translation-only. If Surface-anchor rebasing can rotate the
@@ -69,7 +70,7 @@ crates/stellar-physics/src/
 
 crates/stellar-engine/src/
   terrain/mod.rs       # TerrainProfile, patch spec, patch registry/loading policy
-  terrain/generation.rs# deterministic fBm + erosion bake; moisture sub-seed
+  terrain/generation.rs  # deterministic fBm + erosion bake; moisture sub-seed
   terrain/biome.rs     # pure biome classification and tint functions
   render/terrain.rs    # Bevy chunks, mesh cache, LOD, skirts, frame sync
 
@@ -122,7 +123,7 @@ outside point into an interior query. `surface_radius(body, direction)`
 returns `R_body + h` for an inside direction and `R_body` otherwise. Both
 `frame_pose(Surface)` and the probe call this function.
 
-For mesh vertices, apply the same curved/g nomonic mapping and then convert
+For mesh vertices, apply the same curved/gnomonic mapping and then convert
 to the fixed patch-local presentation coordinates. Do not independently
 render a flat `(x,y,h)` sheet while collision uses the curved mapping.
 Normals use central differences of grid heights at the query point (with
@@ -176,18 +177,25 @@ keep the current LOD inside the hysteresis band. Above 500 m altitude cap
 detail at L2. Use render radius
 `min(2048, max(1024, 2*altitude + 512))` metres. Above `H_enter`, hide the
 patch and let the exterior icosphere represent the body. Low/WebGL2 caps
-L0 at a 4 m step and uses the smaller render radius. Cost controls reduce
-detail or radius; they never create holes inside the active render region.
+L0 at a 4 m step and uses the smaller render radius. Preserve crack
+protection by basing skirt policy on the actual sampling tier, not the L0
+label. Cost controls reduce detail or radius; they never create holes
+inside the active render region.
 
 ### 5.3 Skirts and transforms
 
 Every L1-L4 chunk emits vertical skirts on all four boundary edges, with
 depth `max(8 m, 2 * step)` (8, 16, 32, and 64 m respectively). Duplicate
 the edge vertices, move only their patch-up coordinate downward, use
- double-sided rendering and the edge vertex color, and include the skirts in
+double-sided rendering and the edge vertex color, and include the skirts in
 the same atomic `(chunk_id, lod)` mesh/cache entry. L0 has no skirts. The
 patch boundary also has a datum skirt where applicable; the cosine taper
 must make the visible patch meet the sphere without a cliff.
+
+Load and bake the patch once when focus descends below `H_enter`, behind a
+loading state; cache the immutable grid and never bake per chunk or in
+parallel. Above `H_exit = 1.2 * H_enter`, despawn chunks and release the
+render cache without touching physics state.
 
 Chunk entities are visible only in the terrain `Surface` frame. Recompute
 their transforms from `f64` patch/frame poses after every origin or anchor

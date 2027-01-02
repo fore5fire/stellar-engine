@@ -25,12 +25,14 @@
 mod audio;
 mod bindings_input;
 mod biomes;
+mod economy;
 mod formations;
 mod guidance;
 mod hud_nav;
 mod intent;
 mod intent_gamepad;
 mod perf_harness;
+mod quests;
 mod save;
 mod star_profiles;
 mod station;

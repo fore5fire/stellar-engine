@@ -27,6 +27,7 @@ mod bindings_input;
 mod biomes;
 mod dialogue;
 mod economy;
+mod eva;
 mod factions;
 mod formations;
 mod guidance;
@@ -45,8 +46,10 @@ mod scanning;
 mod star_profiles;
 mod station;
 mod station_visual;
+mod surface_walk;
 mod system;
 mod terrain;
+mod terrain_chunks;
 mod terrain_mesh;
 mod textures;
 

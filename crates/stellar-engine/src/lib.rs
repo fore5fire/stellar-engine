@@ -20,6 +20,7 @@
 pub use stellar_physics as physics;
 pub mod audio;
 pub mod combat;
+pub mod combat_recharge;
 pub mod cutscene;
 pub mod dock;
 pub mod orbit;

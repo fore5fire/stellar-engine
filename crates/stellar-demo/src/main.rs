@@ -57,6 +57,7 @@ mod terrain_biomes;
 mod terrain_chunks;
 mod terrain_mesh;
 mod textures;
+mod vehicle_hud;
 mod vehicles;
 
 use intent::{
